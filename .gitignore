@@ -13,9 +13,7 @@ npm-debug.log*
 
 # Strictly exclude local project instructions, test suites, test data, and verification reports
 GEMINI.md
-CLAUDE.md
 .local/
-.claude/
 test/
 tests/
 __tests__/
