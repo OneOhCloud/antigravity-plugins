@@ -8,23 +8,26 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { attachHistoryTotalsToConversations, collectGlobalTokenHistory } from './history_aggregator.mjs';
 import { collectHostSystemMetrics, markHostMetricsClientActive } from './host_metrics.mjs';
-import { collectStepIndicesFromRecords, ensureConversationIndexed, getConversationSummaryTotals, getGlobalModelRegistrySnapshot, parsePrevDbSize, statDbSignature } from './index_store.mjs';
+import { collectStepIndicesFromRecords, ensureConversationIndexed, getConversationSummaryTotals, getGlobalModelRegistrySnapshot, parsePrevDbSize, startBackgroundWarmup, statDbSignature } from './index_store.mjs';
 import { fetchGeneratorMetadataDelta } from './ls_stream_client.mjs';
 import { getModelCatalog, resolveModelInfo } from './model_catalog.mjs';
 import { isValidChatStepRecord } from './proto_decoder.mjs';
 import { collectRuntimeEnvironment } from './runtime_env.mjs';
-import { listAvailableConversations, resolveConversationLifecycleStatus, resolveWorkspaceScopedConversations } from './session_tree.mjs';
+import { bumpLiveSummaryOverlayRevision, listAvailableConversations, resolveConversationLifecycleStatus, resolveWorkspaceScopedConversations } from './session_tree.mjs';
 import { findConversationDbOnDisk, getGeminiRootDir, readGeneratorMetadataFromSqlite, readLatestCheckpointFromSqlite, readStepTimestampsByIndices, readStepTimestampsFromTranscriptTail, resolveStepTimestampInfo } from './sqlite_engine.mjs';
 import { aggregateScopedTokensAndModels, buildThroughputPayload, computeThroughputWindowSummary, isStepValidForE2E } from './throughput_aggregator.mjs';
 
-const MAX_DETAILED_CONVS = 32;
+const MAX_DETAILED_CONVS = 12;
+const MAX_SESSION_MEMO_ENTRIES = 8;
+const SESSION_MEMO_TTL_MS = 1000;
+const GLOBAL_COLD_MAX_NEW_SCANS = 12;
 const DEFAULT_GLOBAL_LIMIT = 500;
 const DEFAULT_LIVE_WINDOW_MS = 60_000;
 const DEFAULT_STEPS_LIMIT = 80;
 const STEP_NUM_FIELDS = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'totalPromptTokens', 'outputTokens', 'thinkingOutputTokens', 'responseOutputTokens', 'timeToFirstTokenSec', 'streamingDurationSec', 'totalDurationSec', 'streamingTokPerSec', 'responseStreamingTokPerSec', 'e2eTokPerSec', 'retryCount', 'estimatedTokensUsed', 'maxContextTokens', 'plannerMaxOutputTokens'];
 const STEP_BOOL_FIELDS = ['isSinglePacketFlush', 'isValidThroughputSample', 'isValidE2ESample'];
-const detailedNodeCache = new Map(), revisionWaiters = new Set();
-let currentRev = 1;
+const detailedNodeCache = new Map(), sessionSnapshotMemo = new Map(), revisionWaiters = new Set();
+let currentRev = 1, activeColdWarmup = null;
 
 const normalizeTreeMode = (mode) => (mode === 'live_1m' ? 'live_1m' : 'active_full');
 const shortEtag = (obj) => createHash('sha256').update(JSON.stringify(obj)).digest('hex').slice(0, 16);
@@ -58,8 +61,15 @@ export function notifyRevision(conversationId = '', reason = 'update') {
   }
 }
 
+function touchSessionMemo(key, value) {
+  if (sessionSnapshotMemo.has(key)) sessionSnapshotMemo.delete(key);
+  sessionSnapshotMemo.set(key, value);
+  while (sessionSnapshotMemo.size > MAX_SESSION_MEMO_ENTRIES) sessionSnapshotMemo.delete(sessionSnapshotMemo.keys().next().value);
+}
+
 export function notifySummaryBatch(updates = [], deletes = []) {
   if ((Array.isArray(updates) && updates.length > 0) || (Array.isArray(deletes) && deletes.length > 0)) {
+    bumpLiveSummaryOverlayRevision();
     notifyRevision('', 'summary_stream');
   }
 }
@@ -92,6 +102,9 @@ export function shutdownTelemetryStore() {
     revisionWaiters.delete(w);
     w.resolve({ changed: false, rev: currentRev, reason: 'shutdown' });
   }
+  activeColdWarmup?.stop();
+  activeColdWarmup = null;
+  sessionSnapshotMemo.clear();
   detailedNodeCache.clear();
 }
 
@@ -378,17 +391,21 @@ async function computeScopedSessionState(conversationId, opts = {}) {
   const { rootConv, subagentsList, activeScope } = resolveTargetRootAndScope(rawId, opts.scope, globalConversations, geminiRoot);
   const allNodes = [rootConv, ...subagentsList];
   const nodeDataById = new Map();
-  let dataSource = 'none';
+  const detailNodes = [];
   for (const node of allNodes) {
     const isTarget = activeScope !== 'root' && activeScope !== 'tree' && activeScope !== 'tree_all' && node.conversationId === activeScope;
     const needsDetail = activeScope === 'tree_all' || node.conversationId === rootConv.conversationId || isTarget || resolveConversationLifecycleStatus(node) === 'active';
-    if (needsDetail) {
-      const { source, entry } = await collectDetailedNodeEntry(node, rootConv, { geminiRoot, env, modelCatalog, nowMs });
-      if (source && source !== 'none' && (dataSource === 'none' || source === 'language_server_rpc')) dataSource = source;
-      nodeDataById.set(node.conversationId, entry);
-    } else {
-      nodeDataById.set(node.conversationId, buildIndexedNodeEntry(node, rootConv, { homeDirPath, modelCatalog, nowMs, lazyIndexMissing: Boolean(opts.lazyIndexMissing) }));
-    }
+    if (needsDetail) detailNodes.push(node);
+    else nodeDataById.set(node.conversationId, buildIndexedNodeEntry(node, rootConv, { homeDirPath, modelCatalog, nowMs, lazyIndexMissing: Boolean(opts.lazyIndexMissing) }));
+  }
+  const detailResults = await Promise.all(
+    detailNodes.map((node) => collectDetailedNodeEntry(node, rootConv, { geminiRoot, env, modelCatalog, nowMs }))
+  );
+  let dataSource = 'none';
+  for (let i = 0; i < detailNodes.length; i += 1) {
+    const { source, entry } = detailResults[i];
+    if (source && source !== 'none' && (dataSource === 'none' || source === 'language_server_rpc')) dataSource = source;
+    nodeDataById.set(detailNodes[i].conversationId, entry);
   }
 
   const scoped = selectScopedEntries(activeScope, rootConv, allNodes, nodeDataById, { nowMs, liveWindowMs: opts.liveWindowMs || DEFAULT_LIVE_WINDOW_MS, treeMode: normalizedTreeMode });
@@ -417,11 +434,31 @@ async function computeScopedSessionState(conversationId, opts = {}) {
   };
 }
 
-const loadGlobalSessions = (homeDirPath, nowMs) => {
-  const globalTokenHistory = collectGlobalTokenHistory({ homeDirPath, nowMs });
+const loadGlobalSessions = (homeDirPath, nowMs, { maxNewScans = Infinity, forceRefresh = false, onPartialScan = null } = {}) => {
+  const globalTokenHistory = collectGlobalTokenHistory({ homeDirPath, nowMs, forceRefresh, maxNewScans, onPartialScan });
   const globalConversations = attachHistoryTotalsToConversations(listAvailableConversations({ homeDirPath, limit: DEFAULT_GLOBAL_LIMIT }), { homeDirPath, nowMs });
   return { globalTokenHistory, globalConversations };
 };
+
+const stripClientModelConfigs = (runtimeEnv) => {
+  if (!runtimeEnv || typeof runtimeEnv !== 'object') return runtimeEnv;
+  const { clientModelConfigs: _omitted, ...rest } = runtimeEnv;
+  return rest;
+};
+
+const buildWsKey = (workspaceUris) => (Array.isArray(workspaceUris) ? workspaceUris.join(',') : String(workspaceUris || ''));
+
+function triggerColdGlobalWarmup(homeDirPath) {
+  if (activeColdWarmup) return;
+  activeColdWarmup = startBackgroundWarmup({
+    homeDirPath,
+    batchSize: 5,
+    onProgress: ({ updatedCount, done }) => {
+      if (updatedCount > 0) notifyRevision('', 'index_warmup');
+      if (done) activeColdWarmup = null;
+    },
+  });
+}
 
 function formatBaseSessionFields(state, nowMs) {
   const e = state.empty;
@@ -438,8 +475,29 @@ function formatBaseSessionFields(state, nowMs) {
 
 export async function getSessionSnapshot(conversationId, opts = {}) {
   markHostMetricsClientActive();
-  const homeDirPath = opts.homeDirPath || homedir(), nowMs = opts.nowMs || Date.now();
+  const homeDirPath = opts.homeDirPath || homedir();
+  const hasExplicitNow = opts.nowMs !== undefined && opts.nowMs !== null;
+  const nowMs = hasExplicitNow ? opts.nowMs : Date.now();
   const stepsLimit = Math.min(500, Math.max(1, Number(opts.stepsLimit) || DEFAULT_STEPS_LIMIT));
+  const useMemo = homeDirPath === homedir() && !hasExplicitNow && !opts.globalConversationsOverride;
+  const memoKey = useMemo
+    ? `${homeDirPath}|${String(conversationId || '')}|${String(opts.scope || '')}|${normalizeTreeMode(opts.treeMode)}|${buildWsKey(opts.workspaceUris)}|${stepsLimit}`
+    : '';
+
+  if (useMemo) {
+    const memo = sessionSnapshotMemo.get(memoKey);
+    if (memo && memo.rev === currentRev && nowMs - memo.computedAtMs < SESSION_MEMO_TTL_MS) {
+      const currentDbSig = memo.rootDbPath ? (statDbSignature(memo.rootDbPath)?.sig || '') : '';
+      if (currentDbSig === memo.rootDbSig) {
+        touchSessionMemo(memoKey, memo);
+        const systemMetrics = await collectHostSystemMetrics({ homeDirPath });
+        const collectedAt = new Date(nowMs).toISOString();
+        if (opts.etag && opts.etag === memo.etag) return { unchanged: true, etag: memo.etag, rev: currentRev, collectedAt, systemMetrics };
+        return { ...memo.payload, collectedAt, systemMetrics };
+      }
+    }
+  }
+
   const [state, systemMetrics] = await Promise.all([
     computeScopedSessionState(conversationId, { ...opts, homeDirPath, nowMs, lazyIndexMissing: false }),
     collectHostSystemMetrics({ homeDirPath }),
@@ -451,12 +509,26 @@ export async function getSessionSnapshot(conversationId, opts = {}) {
     treeTotals: state.sessionHierarchy.treeTotals, activeTree: state.sessionHierarchy.activeTreeTotals, liveTree: state.sessionHierarchy.liveTreeTotals,
     steps: state.stepRecords.length, lastStepTs: last?.timestampMs || 0, lastStepIdx: last?.lastStepIndex ?? -1, stepsLimit,
   });
-  if (opts.etag && opts.etag === etag) return { unchanged: true, etag, rev: currentRev, collectedAt: new Date(nowMs).toISOString(), systemMetrics };
-  return {
-    rev: currentRev, etag, ...formatBaseSessionFields(state, nowMs), systemMetrics,
+  const collectedAt = new Date(nowMs).toISOString();
+  const baseFields = formatBaseSessionFields(state, nowMs);
+  const payload = {
+    rev: currentRev, etag, ...baseFields,
+    conversationMeta: state.empty ? null : slimConversation(state.rootConv),
+    runtimeEnv: stripClientModelConfigs(baseFields.runtimeEnv),
+    systemMetrics,
     availableConversations: state.workspaceConversations.map(slimConversation),
     stepRecords: state.empty ? [] : state.stepRecords.slice(-stepsLimit),
   };
+  if (useMemo) {
+    const targetNode = (!state.empty && state.activeScope !== 'root' && state.activeScope !== 'tree' && state.activeScope !== 'tree_all')
+      ? (state.rootConv.subagents || []).find((s) => s.conversationId === state.activeScope) || state.rootConv
+      : state.rootConv;
+    const rootDbPath = state.empty ? '' : String(targetNode?.dbPath || state.rootConv?.dbPath || '');
+    const rootDbSig = rootDbPath ? (statDbSignature(rootDbPath)?.sig || '') : '';
+    touchSessionMemo(memoKey, { rev: currentRev, computedAtMs: nowMs, rootDbPath, rootDbSig, etag, payload });
+  }
+  if (opts.etag && opts.etag === etag) return { unchanged: true, etag, rev: currentRev, collectedAt, systemMetrics };
+  return payload;
 }
 
 export async function getGlobalSnapshot(opts = {}) {
@@ -467,7 +539,12 @@ export async function getGlobalSnapshot(opts = {}) {
   const sig = { rev: currentRev, tab };
 
   if (tab === 'sessions' || tab === 'all') {
-    const { globalTokenHistory, globalConversations } = loadGlobalSessions(homeDirPath, nowMs);
+    const useNonBlocking = homeDirPath === homedir() && !opts.forceRefresh;
+    const { globalTokenHistory, globalConversations } = loadGlobalSessions(homeDirPath, nowMs, {
+      forceRefresh: Boolean(opts.forceRefresh),
+      maxNewScans: useNonBlocking ? GLOBAL_COLD_MAX_NEW_SCANS : Infinity,
+      onPartialScan: useNonBlocking ? () => triggerColdGlobalWarmup(homeDirPath) : null,
+    });
     result.globalTokenHistory = globalTokenHistory; result.globalConversations = globalConversations;
     sig.hist = globalTokenHistory.periods; sig.count = globalConversations.length; sig.top = globalConversations[0]?.treeLastModifiedTime || '';
   }

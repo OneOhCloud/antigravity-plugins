@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build_ui.mjs",
-    "test": "node --test .local/tests/collector.test.mjs .local/tests/history_live_system.test.mjs .local/tests/updater.test.mjs .local/tests/performance_v2.test.mjs"
+    "test": "node --test --test-concurrency=1 .local/tests/collector.test.mjs .local/tests/history_live_system.test.mjs .local/tests/updater.test.mjs .local/tests/performance_v2.test.mjs"
   },
   "devDependencies": {
     "@tailwindcss/cli": "^4.3.5",

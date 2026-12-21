@@ -19,10 +19,17 @@ import {
 const FALLBACK_DIR_CACHE_TTL_MS = 2000;
 const summaryDbCache = new Map();
 const fallbackDirCache = new Map();
+const assembledTreeCache = new Map();
 let liveSummaryOverlayProvider = null;
+let liveOverlayRev = 0;
+
+export function bumpLiveSummaryOverlayRevision() {
+  liveOverlayRev += 1;
+}
 
 export function setLiveSummaryOverlayProvider(providerFn) {
   liveSummaryOverlayProvider = typeof providerFn === 'function' ? providerFn : null;
+  liveOverlayRev += 1;
 }
 
 export function buildSubagentDisplayTitle(node, parentNode = null) {
@@ -163,22 +170,30 @@ function buildNodeObject(fields) {
 
 const isNonEmptyDb = (p) => { try { return statSync(p).size > 0; } catch { return false; } };
 
-function readCachedSummaryDb(summaryDbPath) {
-  if (!existsSync(summaryDbPath)) return { rows: [], parentsMap: new Map() };
-  let cacheKey = '';
+function getSummaryDbSig(summaryDbPath) {
+  if (!existsSync(summaryDbPath)) return 'missing';
   try {
     const st = statSync(summaryDbPath);
-    if (st.size === 0) return { rows: [], parentsMap: new Map() };
+    if (st.size === 0) return 'empty';
     let walMtime = 0, walSize = 0;
     const wp = `${summaryDbPath}-wal`;
     if (existsSync(wp)) { const wst = statSync(wp); walMtime = wst.mtimeMs; walSize = wst.size; }
-    cacheKey = `${Math.round(st.mtimeMs)}:${st.size}:${Math.round(walMtime)}:${walSize}`;
-    const cached = summaryDbCache.get(summaryDbPath);
-    if (cached && cached.cacheKey === cacheKey) return cached.data;
-  } catch { return { rows: [], parentsMap: new Map() }; }
+    return `${Math.round(st.mtimeMs)}:${st.size}:${Math.round(walMtime)}:${walSize}`;
+  } catch { return 'err'; }
+}
+
+function getFallbackDirSig(convDir) {
+  try { return String(Math.round(statSync(convDir).mtimeMs)); } catch { return 'missing'; }
+}
+
+function readCachedSummaryDb(summaryDbPath) {
+  const cacheKey = getSummaryDbSig(summaryDbPath);
+  if (cacheKey === 'missing' || cacheKey === 'empty' || cacheKey === 'err') return { rows: [], parentsMap: new Map() };
+  const cached = summaryDbCache.get(summaryDbPath);
+  if (cached && cached.cacheKey === cacheKey) return cached.data;
   const res = readConversationSummariesFromSqlite(summaryDbPath);
   const data = { rows: Array.isArray(res?.rows) ? res.rows : [], parentsMap: res?.parentsMap instanceof Map ? res.parentsMap : new Map() };
-  if (cacheKey) summaryDbCache.set(summaryDbPath, { cacheKey, data });
+  summaryDbCache.set(summaryDbPath, { cacheKey, data });
   return data;
 }
 
@@ -364,19 +379,36 @@ function assembleRootSessionTrees(byId) {
 
 export function listAvailableConversations({ homeDirPath = homedir(), limit = 50, summaryStreamSnapshot = null } = {}) {
   const geminiRoot = getGeminiRootDir(homeDirPath);
+  const isLiveHome = resolve(homeDirPath) === resolve(homedir());
+  const useTreeCache = !(summaryStreamSnapshot instanceof Map);
+  const summariesSig = APP_SURFACES.map((s) => `${s.id}:${getSummaryDbSig(join(geminiRoot, s.id, 'conversation_summaries.db'))}`).join('|');
+  const fallbackDirSig = APP_SURFACES.map((s) => `${s.id}:${getFallbackDirSig(join(geminiRoot, s.id, 'conversations'))}`).join('|');
+  const overlayRev = isLiveHome ? liveOverlayRev : -1;
+  const now = Date.now();
+  if (useTreeCache) {
+    const cached = assembledTreeCache.get(geminiRoot);
+    if (
+      cached &&
+      cached.summariesSig === summariesSig &&
+      cached.fallbackDirSig === fallbackDirSig &&
+      cached.overlayRev === overlayRev &&
+      now - cached.checkedAtMs < FALLBACK_DIR_CACHE_TTL_MS
+    ) return cached.roots.slice(0, limit);
+  }
   const byId = new Map();
   for (const surface of APP_SURFACES) {
     loadSurfaceSummaryNodes(surface, geminiRoot, byId);
     loadSurfaceFallbackDbNodes(surface, geminiRoot, byId);
   }
-  if (resolve(homeDirPath) === resolve(homedir())) {
+  if (isLiveHome) {
     const overlay = summaryStreamSnapshot instanceof Map ? summaryStreamSnapshot : (liveSummaryOverlayProvider?.() || null);
     if (overlay) applyLiveSummaryOverlay(byId, geminiRoot, overlay);
   }
   normalizeParentChains(byId);
-  return assembleRootSessionTrees(byId)
-    .sort((a, b) => compareTimestampAsc(b.treeLastModifiedTime, a.treeLastModifiedTime))
-    .slice(0, limit);
+  const roots = assembleRootSessionTrees(byId)
+    .sort((a, b) => compareTimestampAsc(b.treeLastModifiedTime, a.treeLastModifiedTime));
+  if (useTreeCache) assembledTreeCache.set(geminiRoot, { summariesSig, fallbackDirSig, overlayRev, checkedAtMs: now, roots });
+  return roots.slice(0, limit);
 }
 
 export function resolveWorkspaceScopedConversations(allConversations, { workspaceUris = [], requestedConversationId = '' } = {}) {

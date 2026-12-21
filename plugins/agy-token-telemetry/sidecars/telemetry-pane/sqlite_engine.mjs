@@ -31,7 +31,6 @@ function createLru(maxEntries) {
   };
 }
 
-const sqliteFileCache = createLru(64);
 const sqliteCheckpointCache = createLru(128);
 const sqliteHierarchyCache = createLru(512);
 const sqliteStepTimestampCache = createLru(64);
@@ -153,22 +152,23 @@ export function readGeneratorMetadataFromSqlite(dbPath, { afterIdx = -1, modelCa
   const after = Number.isFinite(afterIdx) && afterIdx >= 0 ? Math.floor(afterIdx) : -1;
   const sig = getDbStatSig(dbPath);
   if (sig.size <= 0) return [];
-  const cacheKey = after < 0 && sig.cacheKey ? `${sig.cacheKey}:${modelCatalog?.fetchedAtMs || 0}` : '';
-  if (cacheKey) {
-    const cached = sqliteFileCache.get(dbPath);
-    if (cached?.cacheKey === cacheKey) return cached.records;
-  }
-  const res = DatabaseSyncCtor
-    ? queryRows(dbPath, 'SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC', '', [after])
-    : queryRows(dbPath, '', `SELECT idx, hex(data) AS data FROM gen_metadata WHERE idx > ${after} ORDER BY idx ASC;`);
-  if (!res.ok) return [];
   const records = [];
-  for (const row of res.rows) {
-    if (!row?.data) continue;
-    try { const d = decodeGeneratorMetadataProto(row.data, { modelCatalog }); d.metadataIndex = Number(row.idx); records.push(d); }
+  const decodeAndPush = (idx, data) => {
+    if (!data) return;
+    try { const d = decodeGeneratorMetadataProto(data, { modelCatalog }); d.metadataIndex = Number(idx); records.push(d); }
     catch { /* skip malformed row */ }
+  };
+  if (DatabaseSyncCtor) {
+    const res = withReadOnlyDb(dbPath, (db) => {
+      const stmt = db.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC');
+      for (const row of stmt.iterate(after)) decodeAndPush(row?.idx, row?.data);
+      return true;
+    });
+    return res.ok ? records : [];
   }
-  if (cacheKey) sqliteFileCache.set(dbPath, { cacheKey, records });
+  const res = runCliJson(dbPath, `SELECT idx, hex(data) AS data FROM gen_metadata WHERE idx > ${after} ORDER BY idx ASC;`);
+  if (!res.ok) return [];
+  for (const row of res.rows) decodeAndPush(row?.idx, row?.data);
   return records;
 }
 

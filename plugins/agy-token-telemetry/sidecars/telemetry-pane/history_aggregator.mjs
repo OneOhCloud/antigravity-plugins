@@ -155,7 +155,7 @@ function buildMonthlySlices(todayMidnight, sumRange, mtdDeltaRatio) {
   return months;
 }
 
-export function collectGlobalTokenHistory({ homeDirPath = homedir(), nowMs = Date.now(), forceRefresh = false } = {}) {
+export function collectGlobalTokenHistory({ homeDirPath = homedir(), nowMs = Date.now(), forceRefresh = false, maxNewScans = Infinity, onPartialScan = null } = {}) {
   const geminiRoot = getGeminiRootDir(homeDirPath);
   const dNow = new Date(nowMs);
   const todayMidnight = new Date(dNow.getFullYear(), dNow.getMonth(), dNow.getDate());
@@ -168,7 +168,9 @@ export function collectGlobalTokenHistory({ homeDirPath = homedir(), nowMs = Dat
     if (hot && hot.indexRev === currentRev && Date.now() - hot.computedAtMs < HOT_CACHE_TTL_MS) return hot.payload;
   }
 
-  const syncResult = syncIndexForHome({ homeDirPath, nowMs, forceRefresh });
+  const syncResult = syncIndexForHome({ homeDirPath, nowMs, forceRefresh, maxNewScans });
+  const isPartial = Number.isFinite(maxNewScans) && syncResult.updatedCount >= maxNewScans;
+  if (isPartial) onPartialScan?.(syncResult);
   const earliestKey = syncResult.earliestKey;
   const rollingCutoff = addDaysLocal(todayMidnight, -(MAX_RETENTION_DAYS - 1));
   const dailyMap = buildDailyTotalsMap(syncResult.conversations, earliestKey, todayKey);
@@ -216,7 +218,7 @@ export function collectGlobalTokenHistory({ homeDirPath = homedir(), nowMs = Dat
     },
     days, weeks, months,
   };
-  memoryResultCache.set(cacheKey, { computedAtMs: Date.now(), indexRev: syncResult.revision, payload });
+  if (!isPartial) memoryResultCache.set(cacheKey, { computedAtMs: Date.now(), indexRev: syncResult.revision, payload });
   return payload;
 }
 
