@@ -1,67 +1,90 @@
 /**
- * @fileoverview Host locale detection, shell startup file scanner (`AGY_CLI_*`),
- * and runtime configuration collector (`settings.json`, `config.json`, model catalog).
+ * @fileoverview Host locale detection, stat-cached shell startup file scanner
+ * (`AGY_CLI_*`), and runtime configuration collector backed by `model_catalog`.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import {
-  callLanguageServerRpc,
-  getGeminiRootDir,
-  readJsonFileSafe,
-} from './sqlite_rpc.mjs';
+import { getModelCatalog } from './model_catalog.mjs';
+import { getGeminiRootDir, readJsonFileSafe } from './sqlite_engine.mjs';
 
-/**
- * Scans shell profile files (read-only) to see if `AGY_CLI_AUTO_COMPACT_OVERRIDE`
- * or other `AGY_CLI_*` variables are configured in user startup scripts.
- */
+const FILE_STAT_TTL_MS = 10_000;
+const SHELL_PROFILE_FILES = Object.freeze([
+  '.zshenv',
+  '.zprofile',
+  '.zshrc',
+  '.bashrc',
+  '.bash_profile',
+]);
+
+const parsedFileCache = new Map();
+
+function readCachedFile(filePath, parserFn) {
+  const now = Date.now();
+  const cached = parsedFileCache.get(filePath);
+  if (cached && now - cached.checkedAtMs < FILE_STAT_TTL_MS) {
+    return cached.data;
+  }
+  if (!existsSync(filePath)) {
+    parsedFileCache.set(filePath, {
+      checkedAtMs: now,
+      mtimeMs: -1,
+      size: -1,
+      data: null,
+    });
+    return null;
+  }
+  try {
+    const st = statSync(filePath);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      cached.checkedAtMs = now;
+      return cached.data;
+    }
+    const data = parserFn(filePath);
+    parsedFileCache.set(filePath, {
+      checkedAtMs: now,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      data,
+    });
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function parseShellProfileAgyEnv(fullPath, fileName) {
+  const defs = {};
+  const content = readFileSync(fullPath, 'utf-8');
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = line.match(/^(?:export\s+)?(AGY_CLI_[A-Z0-9_]+)\s*=\s*(.+)$/);
+    if (!match) continue;
+    const varName = match[1];
+    const rawVal = match[2].trim().replace(/^['"]|['"]$/g, '');
+    defs[varName] = { value: rawVal, sourceFile: `~/${fileName}` };
+  }
+  return defs;
+}
+
 function scanShellStartupFilesForAgyEnv(homeDirPath) {
-  const candidateFiles = [
-    '.zshenv',
-    '.zprofile',
-    '.zshrc',
-    '.bashrc',
-    '.bash_profile',
-  ];
   const shellDefinitions = {};
-
-  for (const fileName of candidateFiles) {
+  for (const fileName of SHELL_PROFILE_FILES) {
     const fullPath = join(homeDirPath, fileName);
-    if (!existsSync(fullPath)) continue;
-    try {
-      const content = readFileSync(fullPath, 'utf-8');
-      const lines = content.split(/\r?\n/);
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith('#')) continue;
-        const match = line.match(
-          /^(?:export\s+)?(AGY_CLI_[A-Z0-9_]+)\s*=\s*(.+)$/
-        );
-        if (match) {
-          const varName = match[1];
-          const rawVal = match[2].trim().replace(/^['"]|['"]$/g, '');
-          shellDefinitions[varName] = {
-            value: rawVal,
-            sourceFile: `~/${fileName}`,
-          };
-        }
-      }
-    } catch {
-      // Ignore unreadable shell startup files
+    const defs = readCachedFile(fullPath, (p) =>
+      parseShellProfileAgyEnv(p, fileName)
+    );
+    if (defs) {
+      Object.assign(shellDefinitions, defs);
     }
   }
-
   return shellDefinitions;
 }
 
-/**
- * Detects the preferred UI language (`en` or `zh-CN`) from Antigravity / VSCode
- * NLS configuration or host OS environment variables.
- */
 export function detectHostLocale(env = process.env) {
   const candidates = [];
-
   if (env.ANTIGRAVITY_LOCALE) candidates.push(String(env.ANTIGRAVITY_LOCALE));
   if (env.AGY_LOCALE) candidates.push(String(env.AGY_LOCALE));
 
@@ -108,10 +131,6 @@ export function detectHostLocale(env = process.env) {
   return { hostLocale: 'en', hostLocaleRaw: candidates[0] || 'en-US' };
 }
 
-/**
- * Collects runtime environment variables (`AGY_CLI_AUTO_COMPACT_OVERRIDE`),
- * `settings.json` (`contextWindow`, `model`), `config.json`, and model catalog.
- */
 export async function collectRuntimeEnvironment({
   homeDirPath = homedir(),
   env = process.env,
@@ -120,8 +139,8 @@ export async function collectRuntimeEnvironment({
   const cliSettingsPath = join(geminiRoot, 'antigravity-cli', 'settings.json');
   const globalConfigPath = join(geminiRoot, 'config', 'config.json');
 
-  const cliSettings = readJsonFileSafe(cliSettingsPath) || {};
-  const globalConfig = readJsonFileSafe(globalConfigPath) || {};
+  const cliSettings = readCachedFile(cliSettingsPath, readJsonFileSafe) || {};
+  const globalConfig = readCachedFile(globalConfigPath, readJsonFileSafe) || {};
   const userSettings = globalConfig.userSettings || {};
   const localeInfo = detectHostLocale(env);
 
@@ -161,26 +180,9 @@ export async function collectRuntimeEnvironment({
       ? String(cliSettings.contextWindow)
       : null;
 
-  const modelConfigData = await callLanguageServerRpc(
-    'GetCascadeModelConfigData',
-    {},
-    env
-  );
-  const clientModelConfigs = Array.isArray(modelConfigData?.clientModelConfigs)
-    ? modelConfigData.clientModelConfigs.map((m) => ({
-        label: String(m.label || ''),
-        modelId: String(m.modelId || ''),
-        modelEnum: String(m.modelOrAlias?.model || ''),
-        remainingFraction:
-          typeof m.quotaInfo?.remainingFraction === 'number'
-            ? m.quotaInfo.remainingFraction
-            : null,
-        resetTime: String(m.quotaInfo?.resetTime || ''),
-        tagTitle: String(m.tagTitle || ''),
-        contextWindowOptions: Array.isArray(m.contextWindowOptions)
-          ? m.contextWindowOptions
-          : [],
-      }))
+  const catalog = await getModelCatalog({ env });
+  const clientModelConfigs = Array.isArray(catalog?.clientModelConfigs)
+    ? catalog.clientModelConfigs
     : [];
 
   return {
