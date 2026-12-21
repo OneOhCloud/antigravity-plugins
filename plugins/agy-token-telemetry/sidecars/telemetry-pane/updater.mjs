@@ -26,6 +26,9 @@ const DEFAULT_REPO_SLUG = 'OneOhCloud/antigravity-plugins';
 const CHECK_TIMEOUT_MS = 8000;
 const DOWNLOAD_TIMEOUT_MS = 30000;
 const EXTRACT_TIMEOUT_MS = 15000;
+const UPDATE_CHECK_CACHE_TTL_MS = 30 * 60 * 1000;
+
+const updateCheckCache = new Map();
 
 /**
  * Reads the local plugin manifest (`plugin.json`).
@@ -188,6 +191,19 @@ async function fetchLatestReleaseViaWebRedirect(repoSlug, pluginName, timeoutMs)
 export async function checkForPluginUpdate(options = {}) {
   const pluginRootDir = options.pluginRootDir || DEFAULT_PLUGIN_ROOT;
   const repoSlug = options.repoSlug || process.env.AGY_PLUGINS_REPO || DEFAULT_REPO_SLUG;
+  const shouldWriteCache =
+    !options.releaseApiUrl &&
+    !options.currentVersionOverride;
+  const canUseCache = shouldWriteCache && !options.force;
+  const cacheKey = `${pluginRootDir}::${repoSlug}`;
+
+  if (canUseCache) {
+    const cached = updateCheckCache.get(cacheKey);
+    if (cached && Date.now() - cached.checkedAtMs < UPDATE_CHECK_CACHE_TTL_MS) {
+      return cached.result;
+    }
+  }
+
   const manifest = readLocalPluginManifest(pluginRootDir);
   const currentVersion = options.currentVersionOverride
     ? normalizeVersionString(options.currentVersionOverride)
@@ -228,7 +244,7 @@ export async function checkForPluginUpdate(options = {}) {
     (asset && asset.version) || release?.tag_name || currentVersion
   );
 
-  return {
+  const result = {
     pluginName: manifest.name,
     currentVersion,
     latestVersion,
@@ -240,6 +256,11 @@ export async function checkForPluginUpdate(options = {}) {
     asset,
     checkedAt: Date.now(),
   };
+
+  if (shouldWriteCache) {
+    updateCheckCache.set(cacheKey, { checkedAtMs: Date.now(), result });
+  }
+  return result;
 }
 
 function validateDownloadUrl(rawUrl) {

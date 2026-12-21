@@ -1,23 +1,30 @@
 /**
- * @fileoverview Multi-surface conversation discovery, parent-chain normalization,
- * and DFS multi-level subagent tree assembly (`L1`, `L2`, ...).
+ * @fileoverview Multi-surface conversation discovery, cached summary loading
+ * with `conversation_parents` linkage, live LS stream overlay (scoped strictly
+ * to live `~/.gemini`), and DFS multi-level subagent tree assembly.
  */
 
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { decodeConversationSummaryProto } from './proto_decoder.mjs';
 import {
   APP_SURFACES,
+  findConversationDbOnDisk,
   getGeminiRootDir,
+  readConversationSummariesFromSqlite,
   readTrajectoryHierarchyFromSqlite,
-  runSqliteJsonQuery,
-} from './sqlite_rpc.mjs';
+} from './sqlite_engine.mjs';
 
-/**
- * Formats a human-readable label for a subagent node from its `agentRole`,
- * parent role context (for nested L2+ workers with generic roles), and `agentName`.
- */
+const FALLBACK_DIR_CACHE_TTL_MS = 2000;
+const summaryDbCache = new Map();
+const fallbackDirCache = new Map();
+let liveSummaryOverlayProvider = null;
+
+export function setLiveSummaryOverlayProvider(providerFn) {
+  liveSummaryOverlayProvider = typeof providerFn === 'function' ? providerFn : null;
+}
+
 export function buildSubagentDisplayTitle(node, parentNode = null) {
   const shortId = node.conversationId.slice(0, 8);
   const role = String(node.agentRole || '').trim();
@@ -26,33 +33,22 @@ export function buildSubagentDisplayTitle(node, parentNode = null) {
     parentNode && parentNode.isSubagent
       ? String(parentNode.agentRole || parentNode.displayTitle || '').trim()
       : '';
-
   if (role) {
     if (parentRole && parentRole.toLowerCase() !== role.toLowerCase()) {
-      const parentFirstToken = parentRole.split(/\s+/)[0].toLowerCase();
-      const childFirstToken = role.split(/\s+/)[0].toLowerCase();
-      if (parentFirstToken && parentFirstToken !== childFirstToken) {
+      if (parentRole.split(/\s+/)[0].toLowerCase() !== role.split(/\s+/)[0].toLowerCase()) {
         return `${parentRole} · ${role}`;
       }
     }
     return role;
   }
-  if (agent) {
-    return parentRole ? `${parentRole} · ${agent}` : agent;
-  }
+  if (agent) return parentRole ? `${parentRole} · ${agent}` : agent;
   return node.title || `Subagent ${shortId}`;
 }
 
-/**
- * Resolves the tri-state lifecycle status (`'active' | 'completed' | 'inactive'`)
- * for a conversation or subagent node.
- */
 export function resolveConversationLifecycleStatus(node) {
   if (!node) return 'inactive';
   const status = String(node.status || '').trim();
   const statusEnum = Number(node.statusEnum || 0);
-  const notFullyIdle = Boolean(node.notFullyIdle);
-  const killed = Boolean(node.killed);
   const terminationReason = Number(node.terminationReason || 0);
   const stepCount = Number(node.stepCount || node.requestCount || 0);
 
@@ -61,638 +57,370 @@ export function resolveConversationLifecycleStatus(node) {
     status === 'CASCADE_RUN_STATUS_BUSY' ||
     status === 'CASCADE_RUN_STATUS_CANCELING' ||
     statusEnum === 2 ||
-    notFullyIdle
-  ) {
-    return 'active';
-  }
-
-  if (killed || terminationReason === 1 || terminationReason === 2) {
-    return 'inactive';
-  }
-
-  if (status === 'CASCADE_RUN_STATUS_COMPLETED') {
-    return 'completed';
-  }
-
-  if (node.isSubagent) {
-    if (
-      stepCount > 0 ||
-      terminationReason === 4 ||
-      terminationReason === 5 ||
-      status === 'CASCADE_RUN_STATUS_IDLE'
-    ) {
-      return stepCount > 0 || terminationReason === 4 || terminationReason === 5
-        ? 'completed'
-        : 'inactive';
-    }
-    return 'inactive';
-  }
-
+    Boolean(node.notFullyIdle)
+  ) return 'active';
+  if (Boolean(node.killed) || terminationReason === 1 || terminationReason === 2) return 'inactive';
+  if (status === 'CASCADE_RUN_STATUS_COMPLETED') return 'completed';
+  if (node.isSubagent && (stepCount > 0 || terminationReason === 4 || terminationReason === 5)) return 'completed';
   return 'inactive';
 }
 
-function toTruthySqliteBool(val) {
-  return val === 1 || val === true || val === '1' || val === 'true';
-}
-
-export function parseTimestampMs(rawTs) {
-  if (typeof rawTs === 'number') {
-    return Number.isFinite(rawTs) ? rawTs : 0;
-  }
-  const str = String(rawTs || '').trim();
-  if (!str) return 0;
-  const parsed = Date.parse(str);
+const toTruthySqliteBool = (v) => v === 1 || v === true || v === '1' || v === 'true';
+export const parseTimestampMs = (rawTs) => {
+  if (typeof rawTs === 'number') return Number.isFinite(rawTs) ? rawTs : 0;
+  const parsed = Date.parse(String(rawTs || '').trim());
   return Number.isFinite(parsed) ? parsed : 0;
-}
-
-export function compareTimestampAsc(a, b) {
-  const aMs = parseTimestampMs(a);
-  const bMs = parseTimestampMs(b);
-  if (aMs !== bMs) return aMs - bMs;
-  return String(a || '').localeCompare(String(b || ''));
-}
+};
+export const compareTimestampAsc = (a, b) => {
+  const diff = parseTimestampMs(a) - parseTimestampMs(b);
+  return diff !== 0 ? diff : String(a || '').localeCompare(String(b || ''));
+};
 
 export function normalizeWorkspaceUri(rawUri) {
   if (!rawUri || typeof rawUri !== 'string') return '';
   let trimmed = rawUri.trim();
   if (!trimmed) return '';
-  if (!trimmed.startsWith('file://') && trimmed.startsWith('/')) {
-    trimmed = `file://${trimmed}`;
-  }
+  if (!trimmed.startsWith('file://') && trimmed.startsWith('/')) trimmed = `file://${trimmed}`;
   return trimmed.replace(/\/+$/, '');
 }
 
 export function parseWorkspaceUriList(rawWorkspaceUris, fallbackUris = []) {
   const candidates = [];
-  if (Array.isArray(rawWorkspaceUris)) {
-    candidates.push(...rawWorkspaceUris);
-  } else if (typeof rawWorkspaceUris === 'string' && rawWorkspaceUris.trim()) {
+  if (Array.isArray(rawWorkspaceUris)) candidates.push(...rawWorkspaceUris);
+  else if (typeof rawWorkspaceUris === 'string' && rawWorkspaceUris.trim()) {
     const str = rawWorkspaceUris.trim();
     if (str.startsWith('[')) {
-      try {
-        const parsed = JSON.parse(str);
-        if (Array.isArray(parsed)) {
-          candidates.push(...parsed);
-        }
-      } catch {
-        candidates.push(str);
-      }
-    } else {
-      candidates.push(...str.split(','));
-    }
+      try { const p = JSON.parse(str); if (Array.isArray(p)) candidates.push(...p); } catch { candidates.push(str); }
+    } else candidates.push(...str.split(','));
   }
-  if (Array.isArray(fallbackUris)) {
-    candidates.push(...fallbackUris);
-  }
-
-  const normalized = [];
+  if (Array.isArray(fallbackUris)) candidates.push(...fallbackUris);
+  const out = [];
   for (const item of candidates) {
     const uri = normalizeWorkspaceUri(item);
-    if (uri && !normalized.includes(uri)) {
-      normalized.push(uri);
-    }
+    if (uri && !out.includes(uri)) out.push(uri);
   }
-  return normalized;
+  return out;
 }
 
-export function deriveWorkspaceIdentity(
-  workspaceUriList,
-  surfaceId = '',
-  projectId = ''
-) {
-  const primaryUri = Array.isArray(workspaceUriList)
-    ? workspaceUriList[0] || ''
-    : '';
+export function deriveWorkspaceIdentity(workspaceUriList, surfaceId = '', projectId = '') {
+  const primaryUri = Array.isArray(workspaceUriList) ? workspaceUriList[0] || '' : '';
   if (!primaryUri) {
-    const isCli =
-      surfaceId === 'antigravity-cli' || projectId === 'default-cli-project';
-    return {
-      workspaceName: isCli ? 'CLI' : 'Global',
-      workspaceProjectKey: isCli ? 'cli' : '',
-      worktreeBranch: '',
-    };
+    const isCli = surfaceId === 'antigravity-cli' || projectId === 'default-cli-project';
+    return { workspaceName: isCli ? 'CLI' : 'Global', workspaceProjectKey: isCli ? 'cli' : '', worktreeBranch: '' };
   }
-
   const cleanPath = primaryUri.replace(/^file:\/\//, '');
-  const worktreeMatch = cleanPath.match(
-    /\/\.gemini\/antigravity\/worktrees\/([^/]+)\/([^/]+)$/
-  );
-  if (worktreeMatch) {
-    return {
-      workspaceName: worktreeMatch[1],
-      workspaceProjectKey: worktreeMatch[1].toLowerCase(),
-      worktreeBranch: worktreeMatch[2],
-    };
-  }
-
-  const claudeWorktreeMatch = cleanPath.match(
-    /\/([^/]+)\/\.claude\/worktrees\/([^/]+)$/
-  );
-  if (claudeWorktreeMatch) {
-    return {
-      workspaceName: claudeWorktreeMatch[1],
-      workspaceProjectKey: claudeWorktreeMatch[1].toLowerCase(),
-      worktreeBranch: claudeWorktreeMatch[2],
-    };
-  }
-
+  const wt = cleanPath.match(/\/\.gemini\/antigravity\/worktrees\/([^/]+)\/([^/]+)$/) || cleanPath.match(/\/([^/]+)\/\.claude\/worktrees\/([^/]+)$/);
+  if (wt) return { workspaceName: wt[1], workspaceProjectKey: wt[1].toLowerCase(), worktreeBranch: wt[2] };
   const folderName = basename(cleanPath) || cleanPath;
-  return {
-    workspaceName: folderName,
-    workspaceProjectKey: folderName.toLowerCase(),
-    worktreeBranch: '',
-  };
+  return { workspaceName: folderName, workspaceProjectKey: folderName.toLowerCase(), worktreeBranch: '' };
 }
 
-function cleanPreviewFallbackTitle(previewText) {
-  if (!previewText || typeof previewText !== 'string') return '';
-  const firstLine = previewText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find(Boolean);
-  if (!firstLine) return '';
-  return firstLine.length > 52 ? `${firstLine.slice(0, 52)}...` : firstLine;
+function cleanPreviewTitle(previewText) {
+  const first = String(previewText || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+  return first.length > 52 ? `${first.slice(0, 52)}...` : first;
+}
+
+function buildNodeObject(fields) {
+  const parentConversationId = String(fields.parentConversationId || '').trim();
+  const agentName = String(fields.agentName || '').trim();
+  const agentRole = String(fields.agentRole || '').trim();
+  const nestingDepth = Math.max(Number(fields.nestingDepth || 0), parentConversationId ? 1 : 0);
+  const isSubagent = Boolean(parentConversationId || nestingDepth > 0 || agentName || agentRole);
+  const projectId = String(fields.projectId || '').trim();
+  const workspaceUriList = fields.workspaceUriList || [];
+  const ws = deriveWorkspaceIdentity(workspaceUriList, fields.surfaceId, projectId);
+  const node = {
+    conversationId: fields.conversationId,
+    title: fields.title || `会话 ${fields.conversationId.slice(0, 8)}`,
+    preview: String(fields.preview || ''),
+    stepCount: Number(fields.stepCount || 0),
+    lastModifiedTime: String(fields.lastModifiedTime || ''),
+    workspaceUris: fields.workspaceUris ?? (workspaceUriList.length ? JSON.stringify(workspaceUriList) : ''),
+    workspaceUriList,
+    workspaceName: ws.workspaceName,
+    workspaceProjectKey: ws.workspaceProjectKey,
+    worktreeBranch: ws.worktreeBranch,
+    projectId,
+    status: String(fields.status || ''),
+    statusEnum: Number(fields.statusEnum || 0),
+    notFullyIdle: Boolean(fields.notFullyIdle),
+    killed: Boolean(fields.killed),
+    terminationReason: Number(fields.terminationReason || 0),
+    surfaceId: fields.surfaceId,
+    surfaceLabel: fields.surfaceLabel,
+    dbPath: fields.dbPath,
+    isSubagent,
+    nestingDepth,
+    parentConversationId,
+    rootConversationId: String(fields.rootConversationId || '').trim() || (isSubagent ? parentConversationId : fields.conversationId),
+    agentName,
+    agentRole,
+  };
+  node.displayTitle = isSubagent ? buildSubagentDisplayTitle(node) : node.title;
+  node.lifecycleStatus = resolveConversationLifecycleStatus(node);
+  return node;
+}
+
+const isNonEmptyDb = (p) => { try { return statSync(p).size > 0; } catch { return false; } };
+
+function readCachedSummaryDb(summaryDbPath) {
+  if (!existsSync(summaryDbPath)) return { rows: [], parentsMap: new Map() };
+  let cacheKey = '';
+  try {
+    const st = statSync(summaryDbPath);
+    if (st.size === 0) return { rows: [], parentsMap: new Map() };
+    let walMtime = 0, walSize = 0;
+    const wp = `${summaryDbPath}-wal`;
+    if (existsSync(wp)) { const wst = statSync(wp); walMtime = wst.mtimeMs; walSize = wst.size; }
+    cacheKey = `${Math.round(st.mtimeMs)}:${st.size}:${Math.round(walMtime)}:${walSize}`;
+    const cached = summaryDbCache.get(summaryDbPath);
+    if (cached && cached.cacheKey === cacheKey) return cached.data;
+  } catch { return { rows: [], parentsMap: new Map() }; }
+  const res = readConversationSummariesFromSqlite(summaryDbPath);
+  const data = { rows: Array.isArray(res?.rows) ? res.rows : [], parentsMap: res?.parentsMap instanceof Map ? res.parentsMap : new Map() };
+  if (cacheKey) summaryDbCache.set(summaryDbPath, { cacheKey, data });
+  return data;
 }
 
 function loadSurfaceSummaryNodes(surface, geminiRoot, byId) {
   const surfaceDir = join(geminiRoot, surface.id);
-  const summaryDbPath = join(surfaceDir, 'conversation_summaries.db');
   const convDir = join(surfaceDir, 'conversations');
-
-  const rows = runSqliteJsonQuery(
-    summaryDbPath,
-    `SELECT conversation_id, title, preview, step_count, last_modified_time,
-            workspace_uris, status, not_fully_idle, killed, agent_name,
-            parent_conversation_id, nesting_depth, hex(raw_summary) AS hex_raw_summary
-     FROM conversation_summaries
-     ORDER BY last_modified_time DESC;`
-  );
-
+  const { rows, parentsMap } = readCachedSummaryDb(join(surfaceDir, 'conversation_summaries.db'));
   for (const row of rows) {
     const id = String(row.conversation_id || '').trim();
     if (!id) continue;
-    const dbFilePath = join(convDir, `${id}.db`);
-    if (!existsSync(dbFilePath)) continue;
-    try {
-      if (statSync(dbFilePath).size === 0) continue;
-    } catch {
-      continue;
-    }
-
-    const decodedSummary = decodeConversationSummaryProto(row.hex_raw_summary);
-    const parentConversationId =
-      String(row.parent_conversation_id || '').trim() ||
-      decodedSummary.parentConversationId ||
-      '';
-    const nestingDepth = Math.max(
-      Number(row.nesting_depth || 0),
-      Number(decodedSummary.nestingDepth || 0),
-      parentConversationId ? 1 : 0
-    );
-    const agentName =
-      String(row.agent_name || '').trim() || decodedSummary.agentName || '';
-    const agentRole = decodedSummary.agentRole || '';
+    const dbPath = join(convDir, `${id}.db`);
+    if (!isNonEmptyDb(dbPath)) continue;
+    const dec = decodeConversationSummaryProto(row.raw_summary ?? row.hex_raw_summary ?? null);
     const preview = String(row.preview || '').trim();
-    const rawTitle =
-      String(row.title || '').trim() ||
-      decodedSummary.title ||
-      cleanPreviewFallbackTitle(preview);
-    const isSubagent = Boolean(
-      parentConversationId || nestingDepth > 0 || agentName || agentRole
-    );
-    const rootConversationId =
-      decodedSummary.rootConversationId ||
-      (isSubagent ? parentConversationId : id);
-    const notFullyIdle =
-      toTruthySqliteBool(row.not_fully_idle) || decodedSummary.notFullyIdle;
-    const killed = toTruthySqliteBool(row.killed) || decodedSummary.killed;
-    const projectId = decodedSummary.projectId || '';
-    const workspaceUriList = parseWorkspaceUriList(
-      row.workspace_uris,
-      decodedSummary.workspaceUris
-    );
-    const wsIdentity = deriveWorkspaceIdentity(
-      workspaceUriList,
-      surface.id,
-      projectId
-    );
-
-    const node = {
+    byId.set(id, buildNodeObject({
       conversationId: id,
-      title: rawTitle || `会话 ${id.slice(0, 8)}`,
-      preview,
-      stepCount: Number(row.step_count || 0),
-      lastModifiedTime: String(row.last_modified_time || ''),
+      title: String(row.title || '').trim() || dec.title || cleanPreviewTitle(preview),
+      preview, stepCount: row.step_count, lastModifiedTime: row.last_modified_time,
       workspaceUris: String(row.workspace_uris || ''),
-      workspaceUriList,
-      workspaceName: wsIdentity.workspaceName,
-      workspaceProjectKey: wsIdentity.workspaceProjectKey,
-      worktreeBranch: wsIdentity.worktreeBranch,
-      projectId,
-      status: String(row.status || ''),
-      statusEnum: decodedSummary.statusEnum || 0,
-      notFullyIdle,
-      killed,
-      terminationReason: decodedSummary.terminationReason || 0,
-      surfaceId: surface.id,
-      surfaceLabel: surface.label,
-      dbPath: dbFilePath,
-      isSubagent,
-      nestingDepth,
-      parentConversationId,
-      rootConversationId,
-      agentName,
-      agentRole,
-    };
-    node.displayTitle = isSubagent
-      ? buildSubagentDisplayTitle(node)
-      : node.title;
-    node.lifecycleStatus = resolveConversationLifecycleStatus(node);
-    byId.set(id, node);
+      workspaceUriList: parseWorkspaceUriList(row.workspace_uris, dec.workspaceUris),
+      projectId: String(row.project_id || '').trim() || dec.projectId,
+      status: row.status, statusEnum: dec.statusEnum,
+      notFullyIdle: toTruthySqliteBool(row.not_fully_idle) || dec.notFullyIdle,
+      killed: toTruthySqliteBool(row.killed) || dec.killed,
+      terminationReason: dec.terminationReason,
+      surfaceId: surface.id, surfaceLabel: surface.label, dbPath,
+      parentConversationId: String(row.parent_conversation_id || '').trim() || String(parentsMap.get(id) || '').trim() || dec.parentConversationId,
+      rootConversationId: dec.rootConversationId,
+      nestingDepth: Math.max(Number(row.nesting_depth || 0), Number(dec.nestingDepth || 0)),
+      agentName: String(row.agent_name || '').trim() || dec.agentName,
+      agentRole: dec.agentRole,
+    }));
   }
+}
+
+function readCachedFallbackDirEntries(convDir) {
+  let dirMtimeMs = 0;
+  try { dirMtimeMs = statSync(convDir).mtimeMs; } catch { return []; }
+  const now = Date.now();
+  const cached = fallbackDirCache.get(convDir);
+  if (cached && cached.dirMtimeMs === dirMtimeMs && now - cached.checkedAtMs < FALLBACK_DIR_CACHE_TTL_MS) return cached.entries;
+  let files = [];
+  try { files = readdirSync(convDir).filter((f) => f.endsWith('.db')); } catch { return []; }
+  const entries = [];
+  for (const file of files) {
+    const dbPath = join(convDir, file);
+    try {
+      const st = statSync(dbPath);
+      if (st.size > 0) entries.push({ id: basename(file, '.db'), dbPath, mtimeIso: st.mtime.toISOString() });
+    } catch { continue; }
+  }
+  fallbackDirCache.set(convDir, { dirMtimeMs, checkedAtMs: now, entries });
+  return entries;
 }
 
 function loadSurfaceFallbackDbNodes(surface, geminiRoot, byId) {
   const convDir = join(geminiRoot, surface.id, 'conversations');
-  if (!existsSync(convDir)) {
-    return;
+  if (!existsSync(convDir)) return;
+  for (const item of readCachedFallbackDirEntries(convDir)) {
+    if (byId.has(item.id) || !isNonEmptyDb(item.dbPath)) continue;
+    const h = readTrajectoryHierarchyFromSqlite(item.dbPath) || {};
+    byId.set(item.id, buildNodeObject({
+      conversationId: item.id, lastModifiedTime: item.mtimeIso,
+      workspaceUriList: parseWorkspaceUriList(h.workspaceUris),
+      projectId: h.projectId, surfaceId: surface.id, surfaceLabel: surface.label, dbPath: item.dbPath,
+      parentConversationId: h.parentConversationId, rootConversationId: h.rootConversationId,
+      nestingDepth: h.nestingDepth, agentName: h.agentName, agentRole: h.agentRole,
+    }));
   }
-  try {
-    const files = readdirSync(convDir).filter((f) => f.endsWith('.db'));
-    for (const file of files) {
-      const id = basename(file, '.db');
-      if (byId.has(id)) continue;
+}
 
-      const dbFilePath = join(convDir, file);
-      let stat;
-      try {
-        stat = statSync(dbFilePath);
-      } catch {
-        continue;
-      }
-      if (stat.size === 0) continue;
-
-      const fallbackHierarchy = readTrajectoryHierarchyFromSqlite(dbFilePath);
-      const parentConversationId =
-        fallbackHierarchy.parentConversationId || '';
-      const nestingDepth = Math.max(
-        Number(fallbackHierarchy.nestingDepth || 0),
-        parentConversationId ? 1 : 0
-      );
-      const agentName = fallbackHierarchy.agentName || '';
-      const agentRole = fallbackHierarchy.agentRole || '';
-      const isSubagent = Boolean(
-        parentConversationId || nestingDepth > 0 || agentName || agentRole
-      );
-      const rootConversationId =
-        fallbackHierarchy.rootConversationId ||
-        (isSubagent ? parentConversationId : id);
-      const projectId = fallbackHierarchy.projectId || '';
-      const workspaceUriList = parseWorkspaceUriList(
-        fallbackHierarchy.workspaceUris
-      );
-      const wsIdentity = deriveWorkspaceIdentity(
-        workspaceUriList,
-        surface.id,
-        projectId
-      );
-
-      const node = {
-        conversationId: id,
-        title: `会话 ${id.slice(0, 8)}`,
-        preview: '',
-        stepCount: 0,
-        lastModifiedTime: stat.mtime.toISOString(),
-        workspaceUris: workspaceUriList.length
-          ? JSON.stringify(workspaceUriList)
-          : '',
-        workspaceUriList,
-        workspaceName: wsIdentity.workspaceName,
-        workspaceProjectKey: wsIdentity.workspaceProjectKey,
-        worktreeBranch: wsIdentity.worktreeBranch,
-        projectId,
-        status: '',
-        surfaceId: surface.id,
-        surfaceLabel: surface.label,
-        dbPath: dbFilePath,
-        isSubagent,
-        nestingDepth,
-        parentConversationId,
-        rootConversationId,
-        agentName,
-        agentRole,
-      };
-      node.displayTitle = isSubagent
-        ? buildSubagentDisplayTitle(node)
-        : node.title;
-      node.lifecycleStatus = resolveConversationLifecycleStatus(node);
-      byId.set(id, node);
+function applyLiveSummaryOverlay(byId, geminiRoot, liveMap) {
+  if (!(liveMap instanceof Map) || liveMap.size === 0) return;
+  for (const [convId, live] of liveMap.entries()) {
+    if (!convId || !live) continue;
+    const ex = byId.get(convId);
+    const mergedUris = parseWorkspaceUriList(live.workspaceUris, ex?.workspaceUriList || []);
+    if (ex) {
+      const nextMod = live.lastModifiedTime && compareTimestampAsc(live.lastModifiedTime, ex.lastModifiedTime) > 0
+        ? String(live.lastModifiedTime) : ex.lastModifiedTime;
+      byId.set(convId, buildNodeObject({
+        ...ex,
+        title: String(live.title || live.summary || '').trim() || ex.title,
+        stepCount: Math.max(Number(ex.stepCount || 0), Number(live.stepCount || 0)),
+        lastModifiedTime: nextMod,
+        workspaceUriList: mergedUris,
+        workspaceUris: mergedUris.length ? JSON.stringify(mergedUris) : ex.workspaceUris,
+        projectId: String(live.projectId || '').trim() || ex.projectId,
+        status: live.status ? String(live.status) : ex.status,
+        notFullyIdle: live.notFullyIdle !== undefined ? Boolean(live.notFullyIdle) : ex.notFullyIdle,
+        killed: live.killed !== undefined ? Boolean(live.killed) : ex.killed,
+        terminationReason: Number(live.terminationReason || 0) > 0 ? Number(live.terminationReason) : ex.terminationReason,
+        parentConversationId: String(live.parentConversationId || '').trim() || ex.parentConversationId,
+        rootConversationId: String(live.rootConversationId || '').trim() || ex.rootConversationId,
+        nestingDepth: Math.max(Number(ex.nestingDepth || 0), Number(live.nestingDepth || 0)),
+        agentName: String(live.agentName || '').trim() || ex.agentName,
+        agentRole: String(live.agentRole || '').trim() || ex.agentRole,
+      }));
+      continue;
     }
-  } catch {
-    // Ignore directory listing errors
+    const disk = findConversationDbOnDisk(geminiRoot, convId);
+    if (!disk) continue;
+    byId.set(convId, buildNodeObject({
+      conversationId: convId, title: String(live.title || live.summary || '').trim(),
+      stepCount: live.stepCount, lastModifiedTime: live.lastModifiedTime,
+      workspaceUriList: mergedUris, projectId: live.projectId, status: live.status,
+      notFullyIdle: live.notFullyIdle, killed: live.killed, terminationReason: live.terminationReason,
+      surfaceId: disk.surfaceId, surfaceLabel: disk.surfaceLabel, dbPath: disk.dbPath,
+      parentConversationId: live.parentConversationId, rootConversationId: live.rootConversationId,
+      nestingDepth: live.nestingDepth, agentName: live.agentName, agentRole: live.agentRole,
+    }));
   }
 }
 
 function normalizeParentChains(byId) {
   for (const node of byId.values()) {
-    if (!node.isSubagent) {
-      node.rootConversationId = node.conversationId;
-      node.nestingDepth = 0;
-      continue;
-    }
+    if (!node.isSubagent) { node.rootConversationId = node.conversationId; node.nestingDepth = 0; continue; }
     const visited = new Set([node.conversationId]);
-    let cursor = node;
-    let computedDepth = 0;
-    while (
-      cursor.parentConversationId &&
-      byId.has(cursor.parentConversationId) &&
-      !visited.has(cursor.parentConversationId)
-    ) {
+    let cursor = node, depth = 0;
+    while (cursor.parentConversationId && byId.has(cursor.parentConversationId) && !visited.has(cursor.parentConversationId)) {
       visited.add(cursor.parentConversationId);
       cursor = byId.get(cursor.parentConversationId);
-      computedDepth += 1;
+      depth += 1;
     }
-    if (!cursor.isSubagent) {
-      node.rootConversationId = cursor.conversationId;
-    } else if (
-      node.rootConversationId &&
-      byId.has(node.rootConversationId) &&
-      !byId.get(node.rootConversationId).isSubagent
-    ) {
-      // Keep decoded rootConversationId
-    } else {
+    if (!cursor.isSubagent) node.rootConversationId = cursor.conversationId;
+    else if (!(node.rootConversationId && byId.has(node.rootConversationId) && !byId.get(node.rootConversationId).isSubagent)) {
       node.rootConversationId = cursor.conversationId;
     }
-    if (computedDepth > node.nestingDepth) {
-      node.nestingDepth = computedDepth;
-    }
+    if (depth > node.nestingDepth) node.nestingDepth = depth;
   }
 }
 
 function assembleRootSessionTrees(byId) {
-  const childrenByParentId = new Map();
+  const childrenByParent = new Map();
   const rootNodes = [];
-
   for (const node of byId.values()) {
-    if (!node.isSubagent) {
-      rootNodes.push(node);
+    if (!node.isSubagent) { rootNodes.push(node); continue; }
+    const parentId = node.parentConversationId && byId.has(node.parentConversationId)
+      ? node.parentConversationId
+      : node.rootConversationId && byId.has(node.rootConversationId) ? node.rootConversationId : '';
+    if (!parentId || parentId === node.conversationId) {
+      rootNodes.push({ ...node, isSubagent: false, nestingDepth: 0 });
       continue;
     }
-    const effectiveParentId =
-      node.parentConversationId && byId.has(node.parentConversationId)
-        ? node.parentConversationId
-        : node.rootConversationId && byId.has(node.rootConversationId)
-          ? node.rootConversationId
-          : '';
-
-    if (!effectiveParentId || effectiveParentId === node.conversationId) {
-      rootNodes.push({
-        ...node,
-        isSubagent: false,
-        nestingDepth: 0,
-      });
-      continue;
-    }
-
-    if (!childrenByParentId.has(effectiveParentId)) {
-      childrenByParentId.set(effectiveParentId, []);
-    }
-    childrenByParentId.get(effectiveParentId).push(node);
+    if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
+    childrenByParent.get(parentId).push(node);
   }
-
-  for (const siblings of childrenByParentId.values()) {
-    siblings.sort((a, b) =>
-      compareTimestampAsc(a.lastModifiedTime, b.lastModifiedTime)
-    );
-  }
+  for (const siblings of childrenByParent.values()) siblings.sort((a, b) => compareTimestampAsc(a.lastModifiedTime, b.lastModifiedTime));
 
   return rootNodes.map((rootNode) => {
-    const subagents = [];
-    const visitedSubIds = new Set([rootNode.conversationId]);
-    let treeLastModifiedTime = String(rootNode.lastModifiedTime || '');
-    let maxNestingDepth = 0;
-
-    function dfsCollect(parentNode, parentDepth) {
-      const children = childrenByParentId.get(parentNode.conversationId) || [];
-      for (const child of children) {
-        if (visitedSubIds.has(child.conversationId)) continue;
-        visitedSubIds.add(child.conversationId);
-        const effectiveDepth = Math.max(child.nestingDepth || 1, parentDepth + 1);
-        const normalizedChild = {
-          ...child,
-          nestingDepth: effectiveDepth,
-          rootConversationId: rootNode.conversationId,
-          parentRole: parentNode.isSubagent
-            ? String(parentNode.agentRole || parentNode.displayTitle || '').trim()
-            : '',
+    const subagents = [], visited = new Set([rootNode.conversationId]);
+    let treeLastMod = String(rootNode.lastModifiedTime || ''), maxDepth = 0;
+    const dfs = (parent, parentDepth) => {
+      for (const child of childrenByParent.get(parent.conversationId) || []) {
+        if (visited.has(child.conversationId)) continue;
+        visited.add(child.conversationId);
+        const effDepth = Math.max(child.nestingDepth || 1, parentDepth + 1);
+        const norm = {
+          ...child, nestingDepth: effDepth, rootConversationId: rootNode.conversationId,
+          parentRole: parent.isSubagent ? String(parent.agentRole || parent.displayTitle || '').trim() : '',
         };
-        normalizedChild.displayTitle = buildSubagentDisplayTitle(
-          normalizedChild,
-          parentNode
-        );
-        normalizedChild.lifecycleStatus =
-          resolveConversationLifecycleStatus(normalizedChild);
-        if (effectiveDepth > maxNestingDepth) {
-          maxNestingDepth = effectiveDepth;
-        }
-        if (
-          compareTimestampAsc(
-            normalizedChild.lastModifiedTime,
-            treeLastModifiedTime
-          ) > 0
-        ) {
-          treeLastModifiedTime = String(normalizedChild.lastModifiedTime);
-        }
-        subagents.push(normalizedChild);
-        dfsCollect(normalizedChild, effectiveDepth);
+        norm.displayTitle = buildSubagentDisplayTitle(norm, parent);
+        norm.lifecycleStatus = resolveConversationLifecycleStatus(norm);
+        if (effDepth > maxDepth) maxDepth = effDepth;
+        if (compareTimestampAsc(norm.lastModifiedTime, treeLastMod) > 0) treeLastMod = String(norm.lastModifiedTime);
+        subagents.push(norm);
+        dfs(norm, effDepth);
       }
-    }
+    };
+    dfs(rootNode, 0);
 
-    dfsCollect(rootNode, 0);
-
-    const rootOwnLifecycleStatus = resolveConversationLifecycleStatus(rootNode);
-    const hasActiveSubagent = subagents.some(
-      (s) => s.lifecycleStatus === 'active'
-    );
-    const allSubagentsCompleted =
-      subagents.length > 0 &&
-      subagents.every((s) => s.lifecycleStatus === 'completed');
-    const lifecycleStatus =
-      rootOwnLifecycleStatus === 'active' || hasActiveSubagent
-        ? 'active'
-        : rootOwnLifecycleStatus;
-    const treeLifecycleStatus =
-      lifecycleStatus === 'active'
-        ? 'active'
-        : allSubagentsCompleted
-          ? 'completed'
-          : rootOwnLifecycleStatus;
-
+    const rootStatus = resolveConversationLifecycleStatus(rootNode);
+    const hasActive = subagents.some((s) => s.lifecycleStatus === 'active');
+    const allCompleted = subagents.length > 0 && subagents.every((s) => s.lifecycleStatus === 'completed');
+    const lifecycleStatus = rootStatus === 'active' || hasActive ? 'active' : rootStatus;
     return {
-      ...rootNode,
-      lifecycleStatus,
-      rootOwnLifecycleStatus,
-      treeLifecycleStatus,
-      treeLastModifiedTime,
-      subagentCount: subagents.length,
-      maxNestingDepth,
-      subagents,
+      ...rootNode, lifecycleStatus, rootOwnLifecycleStatus: rootStatus,
+      treeLifecycleStatus: lifecycleStatus === 'active' ? 'active' : allCompleted ? 'completed' : rootStatus,
+      treeLastModifiedTime: treeLastMod, subagentCount: subagents.length, maxNestingDepth: maxDepth, subagents,
     };
   });
 }
 
-/**
- * Discovers all conversations across `antigravity` (App) and `antigravity-cli` (CLI),
- * linking multi-level subagents (`L1`, `L2`, ...) to their root session in DFS order.
- */
-export function listAvailableConversations({
-  homeDirPath = homedir(),
-  limit = 50,
-} = {}) {
+export function listAvailableConversations({ homeDirPath = homedir(), limit = 50, summaryStreamSnapshot = null } = {}) {
   const geminiRoot = getGeminiRootDir(homeDirPath);
   const byId = new Map();
-
   for (const surface of APP_SURFACES) {
     loadSurfaceSummaryNodes(surface, geminiRoot, byId);
     loadSurfaceFallbackDbNodes(surface, geminiRoot, byId);
   }
-
+  if (resolve(homeDirPath) === resolve(homedir())) {
+    const overlay = summaryStreamSnapshot instanceof Map ? summaryStreamSnapshot : (liveSummaryOverlayProvider?.() || null);
+    if (overlay) applyLiveSummaryOverlay(byId, geminiRoot, overlay);
+  }
   normalizeParentChains(byId);
-  const enrichedRoots = assembleRootSessionTrees(byId);
-
-  return enrichedRoots
-    .sort((a, b) =>
-      compareTimestampAsc(b.treeLastModifiedTime, a.treeLastModifiedTime)
-    )
+  return assembleRootSessionTrees(byId)
+    .sort((a, b) => compareTimestampAsc(b.treeLastModifiedTime, a.treeLastModifiedTime))
     .slice(0, limit);
 }
 
-/**
- * Filters global conversations down to those belonging to the current workspace,
- * while preserving the full global list for the Global panel.
- */
-export function resolveWorkspaceScopedConversations(
-  allConversations,
-  { workspaceUris = [], requestedConversationId = '' } = {}
-) {
+export function resolveWorkspaceScopedConversations(allConversations, { workspaceUris = [], requestedConversationId = '' } = {}) {
   const list = Array.isArray(allConversations) ? allConversations : [];
   if (list.length === 0) {
-    return {
-      currentWorkspace: {
-        name: 'Global',
-        projectKey: '',
-        uris: [],
-        conversationCount: 0,
-      },
-      workspaceConversations: [],
-      defaultConversationId: requestedConversationId || '',
-    };
+    return { currentWorkspace: { name: 'Global', projectKey: '', uris: [], conversationCount: 0 }, workspaceConversations: [], defaultConversationId: requestedConversationId || '' };
   }
-
   const explicitUris = parseWorkspaceUriList(workspaceUris);
-  let matchedRequestedRoot = null;
-  if (requestedConversationId) {
-    matchedRequestedRoot =
-      list.find((c) => c.conversationId === requestedConversationId) ||
-      list.find((c) =>
-        (c.subagents || []).some(
-          (s) => s.conversationId === requestedConversationId
-        )
-      ) ||
-      null;
-  }
+  const matchedRoot = requestedConversationId
+    ? list.find((c) => c.conversationId === requestedConversationId) || list.find((c) => (c.subagents || []).some((s) => s.conversationId === requestedConversationId)) || null
+    : null;
 
-  let effectiveUris = explicitUris;
-  let targetProjectId = '';
-  let targetProjectKey = '';
-  let workspaceName = '';
-
+  let effectiveUris = explicitUris, targetProjectId = '', targetProjectKey = '', workspaceName = '';
   if (effectiveUris.length > 0) {
     const wsId = deriveWorkspaceIdentity(effectiveUris);
     workspaceName = wsId.workspaceName;
     targetProjectKey = wsId.workspaceProjectKey;
-    const uriMatchConv = list.find((c) =>
-      (c.workspaceUriList || []).some((u) => effectiveUris.includes(u))
-    );
-    if (
-      uriMatchConv?.projectId &&
-      uriMatchConv.projectId !== 'default-cli-project'
-    ) {
-      targetProjectId = uriMatchConv.projectId;
-    }
+    const hit = list.find((c) => (c.workspaceUriList || []).some((u) => effectiveUris.includes(u)));
+    if (hit?.projectId && hit.projectId !== 'default-cli-project') targetProjectId = hit.projectId;
   } else {
-    const anchorConv =
-      matchedRequestedRoot ||
-      list.find((c) => c.lifecycleStatus === 'active') ||
-      list[0];
-    effectiveUris = anchorConv?.workspaceUriList || [];
-    targetProjectId =
-      anchorConv?.projectId && anchorConv.projectId !== 'default-cli-project'
-        ? anchorConv.projectId
-        : '';
-    targetProjectKey = anchorConv?.workspaceProjectKey || '';
-    workspaceName = anchorConv?.workspaceName || 'Global';
+    const anchor = matchedRoot || list.find((c) => c.lifecycleStatus === 'active') || list[0];
+    effectiveUris = anchor?.workspaceUriList || [];
+    targetProjectId = anchor?.projectId && anchor.projectId !== 'default-cli-project' ? anchor.projectId : '';
+    targetProjectKey = anchor?.workspaceProjectKey || '';
+    workspaceName = anchor?.workspaceName || 'Global';
   }
 
-  let workspaceConversations = list.filter((conv) => {
-    const convUris = conv.workspaceUriList || [];
-    if (
-      effectiveUris.length > 0 &&
-      convUris.some((u) => effectiveUris.includes(u))
-    ) {
-      return true;
-    }
-    if (
-      targetProjectId &&
-      conv.projectId &&
-      conv.projectId === targetProjectId
-    ) {
-      return true;
-    }
-    if (
-      targetProjectKey &&
-      targetProjectKey !== 'cli' &&
-      conv.workspaceProjectKey === targetProjectKey
-    ) {
-      return true;
-    }
-    return false;
-  });
-
-  if (workspaceConversations.length === 0) {
-    const fallbackConv = matchedRequestedRoot || list[0];
-    workspaceConversations = fallbackConv ? [fallbackConv] : [];
+  let wsConvs = list.filter((c) =>
+    (effectiveUris.length > 0 && (c.workspaceUriList || []).some((u) => effectiveUris.includes(u))) ||
+    (targetProjectId && c.projectId === targetProjectId) ||
+    (targetProjectKey && targetProjectKey !== 'cli' && c.workspaceProjectKey === targetProjectKey)
+  );
+  if (wsConvs.length === 0) {
+    const fallback = matchedRoot || list[0];
+    wsConvs = fallback ? [fallback] : [];
   } else {
-    workspaceConversations.sort((a, b) => {
-      const aActive = a.lifecycleStatus === 'active' ? 1 : 0;
-      const bActive = b.lifecycleStatus === 'active' ? 1 : 0;
-      if (aActive !== bActive) return bActive - aActive;
-      return compareTimestampAsc(
-        b.treeLastModifiedTime || b.lastModifiedTime,
-        a.treeLastModifiedTime || a.lastModifiedTime
-      );
+    wsConvs.sort((a, b) => {
+      const diff = (b.lifecycleStatus === 'active' ? 1 : 0) - (a.lifecycleStatus === 'active' ? 1 : 0);
+      return diff !== 0 ? diff : compareTimestampAsc(b.treeLastModifiedTime || b.lastModifiedTime, a.treeLastModifiedTime || a.lastModifiedTime);
     });
   }
-
-  const defaultConversationId =
-    requestedConversationId ||
-    workspaceConversations.find((c) => c.lifecycleStatus === 'active')
-      ?.conversationId ||
-    workspaceConversations[0]?.conversationId ||
-    list[0]?.conversationId ||
-    '';
-
   return {
-    currentWorkspace: {
-      name:
-        workspaceName ||
-        workspaceConversations[0]?.workspaceName ||
-        'Workspace',
-      projectKey: targetProjectKey,
-      uris: effectiveUris,
-      conversationCount: workspaceConversations.length,
-    },
-    workspaceConversations,
-    defaultConversationId,
+    currentWorkspace: { name: workspaceName || wsConvs[0]?.workspaceName || 'Workspace', projectKey: targetProjectKey, uris: effectiveUris, conversationCount: wsConvs.length },
+    workspaceConversations: wsConvs,
+    defaultConversationId: requestedConversationId || wsConvs.find((c) => c.lifecycleStatus === 'active')?.conversationId || wsConvs[0]?.conversationId || list[0]?.conversationId || '',
   };
 }
