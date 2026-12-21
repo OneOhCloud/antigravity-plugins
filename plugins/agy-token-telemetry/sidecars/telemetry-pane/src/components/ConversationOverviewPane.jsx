@@ -4,7 +4,7 @@
  * pure white layout and top-right host system metrics cluster.
  */
 
-import React, { useMemo } from 'react';
+import React, { memo, useMemo } from 'react';
 import { formatStepSpan, getI18nBridge } from '../utils.js';
 
 function computeContextWindowGrid(usedTokens, maxTokens) {
@@ -126,7 +126,24 @@ function SystemMetricUnit({ id, label, meta, valueText, barPct }) {
   );
 }
 
-export function ConversationOverviewPane({ data, t }) {
+function areOverviewPropsEqual(prev, next) {
+  return (
+    prev.t === next.t &&
+    prev.data?.contextWindowState === next.data?.contextWindowState &&
+    prev.data?.throughput === next.data?.throughput &&
+    prev.data?.tokenTotals === next.data?.tokenTotals &&
+    prev.data?.systemMetrics === next.data?.systemMetrics &&
+    prev.data?.modelsUsed === next.data?.modelsUsed &&
+    prev.data?.stepRecords === next.data?.stepRecords &&
+    prev.data?.treeMode === next.data?.treeMode &&
+    prev.data?.activeScope === next.data?.activeScope
+  );
+}
+
+export const ConversationOverviewPane = memo(function ConversationOverviewPane({
+  data,
+  t,
+}) {
   const {
     fmtInt,
     fmtRate,
@@ -447,4 +464,4 @@ export function ConversationOverviewPane({ data, t }) {
       </div>
     </section>
   );
-}
+}, areOverviewPropsEqual);

@@ -133,9 +133,11 @@ export function VersionFooter({
   }, [mockCurrentVersion]);
 
   useEffect(() => {
-    if (autoCheck) {
+    if (!autoCheck) return undefined;
+    const timer = setTimeout(() => {
       handleCheckUpdate();
-    }
+    }, 3000);
+    return () => clearTimeout(timer);
   }, [autoCheck, handleCheckUpdate]);
 
   const handleInstallUpdate = useCallback(async () => {

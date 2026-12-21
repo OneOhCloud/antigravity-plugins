@@ -3,10 +3,21 @@
  * exclusively with Tailwind CSS utility classes on a single-color white canvas.
  */
 
-import React from 'react';
+import React, { memo } from 'react';
 import { formatStepSpan, getI18nBridge } from '../utils.js';
 
-export function ConversationDetailsPane({ data, t }) {
+function areDetailsPropsEqual(prev, next) {
+  return (
+    prev.t === next.t &&
+    prev.data?.tokenTotals === next.data?.tokenTotals &&
+    prev.data?.stepRecords === next.data?.stepRecords
+  );
+}
+
+export const ConversationDetailsPane = memo(function ConversationDetailsPane({
+  data,
+  t,
+}) {
   const { fmtInt, fmtRate, fmtSec } = getI18nBridge();
   const fmtCompact = t('fmtCompact');
   const totals = data?.tokenTotals || {};
@@ -188,4 +199,4 @@ export function ConversationDetailsPane({ data, t }) {
       </div>
     </section>
   );
-}
+}, areDetailsPropsEqual);

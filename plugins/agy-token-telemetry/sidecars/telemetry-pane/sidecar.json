@@ -12,7 +12,8 @@
       {
         "path": "/",
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        "title": "Token Telemetry"
+        "title": "Token Telemetry",
+        "show_in_toolbar": true
       }
     ]
   }

@@ -42,47 +42,108 @@ export function formatAutoCompactSource(ac, t) {
   return t('unsetDefaultPolicy');
 }
 
-export async function apiFetch(url, payload) {
+const TELEMETRY_QUERY_KEYS = [
+  'conversationId',
+  'scope',
+  'treeMode',
+  'recentWindowSize',
+  'etag',
+  'tab',
+  'stepsLimit',
+  'rev',
+  'timeoutMs',
+];
+
+const SESSION_CACHE_PREFIX = 'agy_telemetry_swr_v1:';
+const MAX_SESSION_CACHE_BYTES = 256 * 1024;
+const textEncoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+
+export function buildTelemetryQueryParams(payload = {}) {
   const params = new URLSearchParams();
-  if (payload && payload.conversationId) {
-    params.set('conversationId', payload.conversationId);
+  if (!payload || typeof payload !== 'object') return params;
+
+  for (const key of TELEMETRY_QUERY_KEYS) {
+    const val = payload[key];
+    if (val !== undefined && val !== null && val !== '') {
+      params.set(key, String(val));
+    }
   }
-  if (payload && payload.scope) {
-    params.set('scope', String(payload.scope));
+
+  if (payload.workspaceUris !== undefined && payload.workspaceUris !== null) {
+    if (Array.isArray(payload.workspaceUris)) {
+      if (payload.workspaceUris.length > 0) {
+        params.set('workspaceUris', JSON.stringify(payload.workspaceUris));
+      }
+    } else if (String(payload.workspaceUris) !== '') {
+      params.set('workspaceUris', String(payload.workspaceUris));
+    }
   }
-  if (payload && payload.treeMode) {
-    params.set('treeMode', String(payload.treeMode));
-  }
-  if (payload && payload.recentWindowSize) {
-    params.set('recentWindowSize', String(payload.recentWindowSize));
-  }
-  if (payload && payload.workspaceUris) {
-    params.set(
-      'workspaceUris',
-      typeof payload.workspaceUris === 'string'
-        ? payload.workspaceUris
-        : JSON.stringify(payload.workspaceUris)
+
+  return params;
+}
+
+function buildSessionCacheKey(convId, scope, treeMode) {
+  return `${SESSION_CACHE_PREFIX}${convId || 'default'}:${scope || 'root'}:${treeMode || 'active_full'}`;
+}
+
+function measureByteLength(str) {
+  if (textEncoder) return textEncoder.encode(str).length;
+  return str.length * 2;
+}
+
+export function readCachedSessionSnapshot(convId, scope, treeMode) {
+  try {
+    const raw = window.sessionStorage.getItem(
+      buildSessionCacheKey(convId, scope, treeMode)
     );
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || parsed.unchanged === true) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
   }
-  const query = params.toString();
+}
+
+export function writeCachedSessionSnapshot(convId, scope, treeMode, data) {
+  try {
+    if (!data || typeof data !== 'object' || data.unchanged === true) return;
+    const slim = { ...data };
+    delete slim.globalTokenHistory;
+    delete slim.globalConversations;
+    delete slim.globalModelRegistry;
+    const serialized = JSON.stringify(slim);
+    if (measureByteLength(serialized) > MAX_SESSION_CACHE_BYTES) return;
+    window.sessionStorage.setItem(
+      buildSessionCacheKey(convId, scope, treeMode),
+      serialized
+    );
+  } catch {
+    // Ignore storage quota or serialization errors
+  }
+}
+
+export async function apiFetch(url, payload = {}, options = {}) {
+  const query = buildTelemetryQueryParams(payload).toString();
   const getUrl = query ? `${url}?${query}` : url;
-
-  const hasToken = Boolean(
-    new URLSearchParams(window.location.search).get('token')
-  );
-  if (
-    hasToken &&
-    window.sidecar &&
-    typeof window.sidecar.fetch === 'function'
-  ) {
-    const res = await window.sidecar.fetch(url, {
-      method: 'POST',
-      body: JSON.stringify(payload || {}),
-    });
-    if (res.ok) return res.json();
+  const init = {
+    method: 'GET',
+    cache: 'no-store',
+  };
+  if (options && options.signal) {
+    init.signal = options.signal;
   }
 
-  const res = await fetch(getUrl);
-  if (!res.ok) throw new Error(await res.text());
+  const res =
+    window.sidecar && typeof window.sidecar.fetch === 'function'
+      ? await window.sidecar.fetch(getUrl, init)
+      : await fetch(getUrl, init);
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(errText || `HTTP ${res.status}`);
+  }
   return res.json();
 }

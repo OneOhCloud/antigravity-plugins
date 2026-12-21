@@ -3,14 +3,26 @@
  * exclusively with Tailwind CSS utility classes on a single-color white canvas.
  */
 
-import React from 'react';
+import React, { memo } from 'react';
 import {
   formatAutoCompactSource,
   formatStepSpan,
   getI18nBridge,
 } from '../utils.js';
 
-export function GlobalConfigStepsPane({ data, t }) {
+function areGlobalConfigStepsPropsEqual(prev, next) {
+  return (
+    prev.t === next.t &&
+    prev.data?.runtimeEnv === next.data?.runtimeEnv &&
+    prev.data?.contextWindowState === next.data?.contextWindowState &&
+    prev.data?.stepRecords === next.data?.stepRecords
+  );
+}
+
+export const GlobalConfigStepsPane = memo(function GlobalConfigStepsPane({
+  data,
+  t,
+}) {
   const { fmtInt, fmtRate, fmtSec, fmtContextTokens } = getI18nBridge();
   const fmtCompact = t('fmtCompact');
 
@@ -185,4 +197,4 @@ export function GlobalConfigStepsPane({ data, t }) {
       </div>
     </section>
   );
-}
+}, areGlobalConfigStepsPropsEqual);
