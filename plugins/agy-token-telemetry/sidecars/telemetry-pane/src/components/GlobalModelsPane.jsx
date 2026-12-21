@@ -3,10 +3,17 @@
  * exclusively with Tailwind CSS utility classes on a single-color white canvas.
  */
 
-import React from 'react';
+import React, { memo } from 'react';
 import { getI18nBridge } from '../utils.js';
 
-export function GlobalModelsPane({ data, t }) {
+function areGlobalModelsPropsEqual(prev, next) {
+  return (
+    prev.t === next.t &&
+    prev.data?.globalModelRegistry === next.data?.globalModelRegistry
+  );
+}
+
+export const GlobalModelsPane = memo(function GlobalModelsPane({ data, t }) {
   const { fmtInt, fmtRate, fmtContextTokens } = getI18nBridge();
   const fmtCompact = t('fmtCompact');
 
@@ -182,4 +189,4 @@ export function GlobalModelsPane({ data, t }) {
       </div>
     </section>
   );
-}
+}, areGlobalModelsPropsEqual);
