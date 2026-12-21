@@ -41,7 +41,7 @@ git clone https://github.com/OneOhCloud/antigravity-plugins.git
 
 | Plugin Name | Category | Version | Languages | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| [`agy-token-telemetry`](./plugins/agy-token-telemetry/README.md) | Sidecar Aux Pane / Telemetry | `1.3.4` | `en`, `zh-CN` | Real-time session token usage, 3-month historical token KPIs, host system metrics (`CPU / Load / Memory / Disk`), `gen_metadata` model & endpoint mapping, live 1m `tok/s` velocity, and `contextWindow` wafer matrix. |
+| [`agy-token-telemetry`](./plugins/agy-token-telemetry/README.md) | Sidecar Aux Pane / Telemetry | `2.42.0` | `en`, `zh-CN` | Millisecond-boot reactive telemetry for Antigravity 2.42.0: native `node:sqlite` streaming reads, Language Server delta/stream APIs, 3-month incremental token KPIs, host metrics (`CPU / Load / Memory / Disk`), model & endpoint registry, live `tok/s` velocity, and `contextWindow` wafer matrix. |
 
 ---
 
@@ -62,23 +62,31 @@ antigravity-plugins/
 │       │   └── logo.svg                     # Pure vector SVG logo
 │       └── sidecars/
 │           └── telemetry-pane/
-│               ├── sidecar.json             # Sidecar process & auxiliary pane config
-│               ├── main.mjs                 # Sidecar HTTP/API entrypoint
-│               ├── collector.mjs            # Telemetry aggregation & model registry facade
-│               ├── history_aggregator.mjs   # Incremental 3-month (92-day) global token ledger
-│               ├── host_metrics.mjs         # Non-blocking host CPU, Load, Memory & Disk sampler
+│               ├── sidecar.json             # Sidecar process, toolbar pin & watch_files config
+│               ├── main.mjs                 # Sidecar entrypoint & lifecycle wiring
+│               ├── sidecar_server.mjs       # Native node:http server with split/ETag/wait APIs
+│               ├── telemetry_store.mjs      # Reactive LRU store, ETag & bounded long-poll rev
+│               ├── sqlite_engine.mjs        # Read-only native node:sqlite streaming engine
+│               ├── sqlite_rpc.mjs           # Legacy re-export compatibility shim
+│               ├── proto_decoder.mjs        # Zero-allocation Protobuf wire decoder
+│               ├── ls_stream_client.mjs     # LS 2.42.0 summary stream & metadata delta client
+│               ├── model_catalog.mjs        # Dynamic AvailableModels & config catalog cache
+│               ├── index_store.mjs          # Persistent v2 incremental ledger & warmup store
+│               ├── session_tree.mjs         # Multi-surface discovery & conversation_parents tree
+│               ├── history_aggregator.mjs   # 3-month (92-day) global token ledger aggregator
 │               ├── throughput_aggregator.mjs # Multi-agent total throughput & token aggregator
-│               ├── session_tree.mjs         # Multi-surface discovery & DFS subagent tree builder
-│               ├── sqlite_rpc.mjs           # Read-only SQLite URI & Language Server RPC client
-│               ├── runtime_env.mjs          # Host locale & runtime config collector
-│               ├── proto_decoder.mjs        # Zero-dependency Protobuf wire decoder
+│               ├── host_metrics.mjs         # Non-blocking async host CPU/Load/Mem/Disk sampler
+│               ├── runtime_env.mjs          # Stat-TTL cached host locale & runtime env collector
+│               ├── collector.mjs            # Legacy telemetry aggregation facade
+│               ├── updater.mjs              # Cached release update checker
 │               ├── dist/                    # Compiled production React 18 + Tailwind CSS v4 bundle
 │               │   ├── index.html           # Production HTML entry
 │               │   └── assets/              # Minified app.css & app.js
 │               └── src/                     # Modular React 18 + Tailwind CSS v4 source (.jsx)
 ├── scripts/
 │   ├── build_ui.mjs                         # Production React 18 + Tailwind CSS v4 compiler
-│   └── install.sh                           # One-step installer script
+│   ├── install.sh                           # One-step installer script
+│   └── package_plugins.sh                   # Per-plugin release archive packager
 ├── LICENSE                                  # MIT License
 ├── README.md                                # Repository documentation (English)
 └── README.zh-CN.md                          # Repository documentation (Simplified Chinese)

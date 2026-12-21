@@ -41,7 +41,7 @@ git clone https://github.com/OneOhCloud/antigravity-plugins.git
 
 | 插件名称 | 类型 | 版本 | 支持语言 | 功能简介 |
 | :--- | :--- | :--- | :--- | :--- |
-| [`agy-token-telemetry`](./plugins/agy-token-telemetry/README.zh-CN.md) | Sidecar 侧边栏面板 / 遥测 | `1.3.4` | `en`, `zh-CN` | 实时统计会话 Token 消耗、全局近 3 个月历史用量趋势、本机 `CPU / 负载 / 内存 / 磁盘` 系统指标、`gen_metadata` 模型与端点映射、活跃实时 `tok/s` 速率及上下文窗口晶圆矩阵。 |
+| [`agy-token-telemetry`](./plugins/agy-token-telemetry/README.zh-CN.md) | Sidecar 侧边栏面板 / 遥测 | `2.42.0` | `en`, `zh-CN` | 面向 Antigravity 2.42.0 的毫秒级响应式遥测插件：内置 `node:sqlite` 流式只读引擎、Language Server 增量/流式接口、近 3 个月增量历史用量、本机 `CPU / 负载 / 内存 / 磁盘` 指标、模型与端点映射、实时 `tok/s` 速率及上下文窗口晶圆矩阵。 |
 
 ---
 
@@ -62,23 +62,31 @@ antigravity-plugins/
 │       │   └── logo.svg                     # 纯矢量 SVG 图标
 │       └── sidecars/
 │           └── telemetry-pane/
-│               ├── sidecar.json             # Sidecar 进程与侧边栏视图配置
-│               ├── main.mjs                 # Sidecar 服务与静态资源入口
-│               ├── collector.mjs            # 遥测聚合与全量模型字典门面
-│               ├── history_aggregator.mjs   # 增量持久化近 3 个月（92 天）全局历史账本聚合器
-│               ├── host_metrics.mjs         # 本机 CPU、负载、物理内存与磁盘容量采样器
+│               ├── sidecar.json             # Sidecar 进程、工具栏固定与 watch_files 配置
+│               ├── main.mjs                 # Sidecar 启动入口与生命周期装配
+│               ├── sidecar_server.mjs       # 原生 node:http 服务（拆分接口、ETag 与长轮询）
+│               ├── telemetry_store.mjs      # 响应式 LRU 存储、ETag 与有界版本长轮询
+│               ├── sqlite_engine.mjs        # 内置 node:sqlite 只读流式解码引擎
+│               ├── sqlite_rpc.mjs           # 旧版导入兼容重导出垫片
+│               ├── proto_decoder.mjs        # 零分配 Protobuf wire-format 解码器
+│               ├── ls_stream_client.mjs     # LS 2.42.0 摘要流与元数据增量客户端
+│               ├── model_catalog.mjs        # 动态 AvailableModels 与配置目录缓存
+│               ├── index_store.mjs          # 持久化 v2 增量账本与分块预热存储
+│               ├── session_tree.mjs         # 双端会话发现与 conversation_parents 树构建
+│               ├── history_aggregator.mjs   # 近 3 个月（92 天）全局历史账本聚合器
 │               ├── throughput_aggregator.mjs # 多代理总吞吐与容量累加器
-│               ├── session_tree.mjs         # 双端会话发现与多级子代理深度优先树构建
-│               ├── sqlite_rpc.mjs           # 只读 SQLite URI 与 Language Server RPC 客户端
-│               ├── runtime_env.mjs          # 宿主语言识别与运行环境配置采集
-│               ├── proto_decoder.mjs        # 零依赖 Protobuf wire-format 解码器
+│               ├── host_metrics.mjs         # 非阻塞异步本机 CPU/负载/内存/磁盘采样器
+│               ├── runtime_env.mjs          # 带 stat-TTL 缓存的宿主语言与运行环境采集
+│               ├── collector.mjs            # 遥测聚合兼容门面
+│               ├── updater.mjs              # 带内存缓存的发布版本检查器
 │               ├── dist/                    # React 18 + Tailwind CSS v4 生产级编译产物
 │               │   ├── index.html           # 生产级 HTML 入口
 │               │   └── assets/              # 压缩后的 app.css 与 app.js
 │               └── src/                     # 模块化 React 18 + Tailwind CSS v4 组件源码 (.jsx)
 ├── scripts/
 │   ├── build_ui.mjs                         # React 18 + Tailwind CSS v4 生产编译脚本
-│   └── install.sh                           # 一键安装脚本
+│   ├── install.sh                           # 一键安装脚本
+│   └── package_plugins.sh                   # 分插件发布包打包脚本
 ├── LICENSE                                  # MIT 开源许可协议
 ├── README.md                                # 仓库英文主文档（默认）
 └── README.zh-CN.md                          # 仓库简体中文主文档
