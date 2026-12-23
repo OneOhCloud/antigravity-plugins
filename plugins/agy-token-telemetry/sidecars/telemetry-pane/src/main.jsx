@@ -5,11 +5,16 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.jsx';
-import { apiFetch, buildTelemetryQueryParams } from './utils.js';
+import {
+  apiFetch,
+  buildTelemetryQueryParams,
+  getSidecarInitialConversationId,
+  getSidecarSearchParams,
+} from './utils.js';
 
 function startInitialPrefetch() {
   try {
-    const urlParams = new URLSearchParams(window.location.search);
+    const urlParams = getSidecarSearchParams();
     let savedPrefs = {};
     try {
       savedPrefs = JSON.parse(
@@ -19,10 +24,7 @@ function startInitialPrefetch() {
       savedPrefs = {};
     }
 
-    const conversationId =
-      urlParams.get('conversationId') ||
-      (window.sidecar && window.sidecar.conversationId) ||
-      '';
+    const conversationId = getSidecarInitialConversationId();
     const scope = urlParams.get('scope') || 'root';
     const rawTreeMode =
       urlParams.get('treeMode') || savedPrefs.treeMode || 'active_full';

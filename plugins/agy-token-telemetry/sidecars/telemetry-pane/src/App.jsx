@@ -16,6 +16,8 @@ import {
   buildTelemetryQueryParams,
   createTranslator,
   getI18nBridge,
+  getSidecarInitialConversationId,
+  getSidecarSearchParams,
   readCachedSessionSnapshot,
   writeCachedSessionSnapshot,
 } from './utils.js';
@@ -86,7 +88,7 @@ function mergeGlobalIntoState(prev, data) {
 export function App() {
   const { detectInitialLang, normalizeLangCode } = getI18nBridge();
   const savedPrefs = useMemo(() => readSavedPrefs(), []);
-  const urlParams = useMemo(() => new URLSearchParams(window.location.search), []);
+  const urlParams = useMemo(() => getSidecarSearchParams(), []);
 
   const initialTabParam = urlParams.get('tab') || '';
   const initialPanelParam = urlParams.get('panel') || '';
@@ -101,10 +103,7 @@ export function App() {
     () => urlParams.getAll('workspaceUri').filter(Boolean),
     [urlParams]
   );
-  const initialConvId = useMemo(
-    () => urlParams.get('conversationId') || window.sidecar?.conversationId || '',
-    [urlParams]
-  );
+  const initialConvId = useMemo(() => getSidecarInitialConversationId(), []);
   const initialScope = urlParams.get('scope') || 'root';
   const initialTreeMode = useMemo(() => {
     const raw = urlParams.get('treeMode') || savedPrefs.treeMode || 'active_full';

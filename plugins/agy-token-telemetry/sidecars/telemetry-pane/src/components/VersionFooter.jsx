@@ -4,9 +4,10 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { getSidecarUiToken } from '../utils.js';
 
 function withAuthToken(url) {
-  const token = new URLSearchParams(window.location.search).get('token');
+  const token = getSidecarUiToken();
   if (!token) return url;
   const sep = url.includes('?') ? '&' : '?';
   return `${url}${sep}token=${encodeURIComponent(token)}`;

@@ -125,6 +125,33 @@ export function writeCachedSessionSnapshot(convId, scope, treeMode, data) {
   }
 }
 
+export function getSidecarSearchParams() {
+  if (typeof window === 'undefined') return new URLSearchParams();
+  const injected = window.__ANTIGRAVITY_SIDECAR_SEARCH__;
+  const raw =
+    typeof injected === 'string' && injected.length > 0
+      ? injected
+      : window.location?.search || '';
+  if (!raw) return new URLSearchParams();
+  return new URLSearchParams(raw.startsWith('?') ? raw : `?${raw}`);
+}
+
+export function getSidecarUiToken() {
+  if (typeof window === 'undefined') return '';
+  const cfgToken = window.__ANTIGRAVITY_SIDECAR_CONFIG__?.token;
+  if (typeof cfgToken === 'string' && cfgToken.length > 0) return cfgToken;
+  return getSidecarSearchParams().get('token') || '';
+}
+
+export function getSidecarInitialConversationId() {
+  if (typeof window === 'undefined') return '';
+  const paramConvId = getSidecarSearchParams().get('conversationId');
+  if (paramConvId) return paramConvId;
+  const cfgConvId = window.__ANTIGRAVITY_SIDECAR_CONFIG__?.conversationId;
+  if (typeof cfgConvId === 'string' && cfgConvId.length > 0) return cfgConvId;
+  return window.sidecar?.conversationId || '';
+}
+
 export async function apiFetch(url, payload = {}, options = {}) {
   const query = buildTelemetryQueryParams(payload).toString();
   const getUrl = query ? `${url}?${query}` : url;

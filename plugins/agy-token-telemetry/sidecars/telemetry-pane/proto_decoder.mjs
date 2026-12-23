@@ -9,10 +9,14 @@ const EMPTY_BYTES = new Uint8Array(0);
 const RETAINED_CUSTOM_KEYS = new Set(['model_enum', 'last_step_index', 'cascade_id', 'root_cascade_id', 'request_id']);
 
 const API_PROVIDER_ENUM_MAP = Object.freeze({
-  0: 'API_PROVIDER_UNSPECIFIED', 1: 'API_PROVIDER_INTERNAL', 2: 'API_PROVIDER_OPENAI',
-  3: 'API_PROVIDER_ANTHROPIC', 4: 'API_PROVIDER_GOOGLE_VERTEX', 5: 'API_PROVIDER_AZURE_OPENAI',
-  6: 'API_PROVIDER_AWS_BEDROCK', 24: 'API_PROVIDER_GOOGLE_GEMINI', 25: 'API_PROVIDER_GOOGLE_EVERGREEN',
-  26: 'API_PROVIDER_ANTHROPIC_VERTEX', 27: 'API_PROVIDER_OPENAI_VERTEX', 28: 'API_PROVIDER_OPENAI_RESPONSES_VERTEX',
+  0: 'API_PROVIDER_UNSPECIFIED',
+  1: 'API_PROVIDER_INTERNAL',
+  3: 'API_PROVIDER_GOOGLE_VERTEX',
+  24: 'API_PROVIDER_GOOGLE_GEMINI',
+  26: 'API_PROVIDER_ANTHROPIC_VERTEX',
+  30: 'API_PROVIDER_GOOGLE_EVERGREEN',
+  31: 'API_PROVIDER_OPENAI_VERTEX',
+  32: 'API_PROVIDER_OPENAI_RESPONSES_VERTEX',
 });
 
 const emptyHierarchy = () => ({
@@ -111,9 +115,10 @@ function forEachField(buf, start, end, onField) {
 
 function lookupCatalog(catalog, { modelEnumInt, modelEnum, modelDisplayName, responseModel }) {
   if (!catalog) return null;
+  const concreteEnum = modelEnum && modelEnum !== 'MODEL_UNSPECIFIED' ? modelEnum : '';
   return (
     (modelEnumInt && catalog.byEnumInt?.get(modelEnumInt)) ||
-    (modelEnum && catalog.byEnum?.get(modelEnum)) ||
+    (concreteEnum && catalog.byEnum?.get(concreteEnum)) ||
     (responseModel && catalog.byModelId?.get(responseModel)) ||
     (modelDisplayName && catalog.byLabel?.get(modelDisplayName)) ||
     null
@@ -124,7 +129,7 @@ function resolveModelEnumFromInt(modelEnumInt, modelCatalog = null) {
   if (!modelEnumInt) return '';
   const hit = modelCatalog?.byEnumInt?.get(modelEnumInt);
   if (hit?.modelEnum) return hit.modelEnum;
-  return modelEnumInt > 1000 && modelEnumInt < 2000
+  return modelEnumInt >= 1000 && modelEnumInt < 10000
     ? `MODEL_PLACEHOLDER_M${modelEnumInt - 1000}`
     : `MODEL_ENUM_${modelEnumInt}`;
 }
@@ -190,8 +195,8 @@ function decodeContextWindowMetadata(buf, start, end) {
 function decodeChatStartMetadata(buf, start, end) {
   let createdAt = ''; let checkpointIndex = -1; let contextWindowMetadata = null;
   forEachField(buf, start, end, (tag, wt, a, b) => {
-    if (wt === 2 && tag === 1) createdAt = decodeTimestampIso(buf, a, b);
-    else if (wt === 0 && tag === 2) checkpointIndex = a;
+    if (wt === 0 && tag === 2) checkpointIndex = a;
+    else if (wt === 2 && tag === 4) createdAt = decodeTimestampIso(buf, a, b);
     else if (wt === 2 && tag === 10) contextWindowMetadata = decodeContextWindowMetadata(buf, a, b);
   });
   return { createdAt, checkpointIndex, contextWindowMetadata };
@@ -210,7 +215,7 @@ function decodeRetainedMapEntry(buf, start, end, out) {
 function decodeChatModelMetadataHot(buf, start, end, modelCatalog) {
   let modelEnumInt = 0; let usage = null; let chatStartMetadata = null;
   let timeToFirstTokenSec = 0; let streamingDurationSec = 0; let retryCount = 0;
-  let responseModel = ''; let modelDisplayName = ''; const customMetadata = {};
+  let responseModel = ''; let responseModelFull = ''; let modelDisplayName = ''; const customMetadata = {};
   let pos = start;
   while (pos >= 0 && pos < end) {
     const t = readVarint(buf, pos, end);
@@ -237,14 +242,16 @@ function decodeChatModelMetadataHot(buf, start, end, modelCatalog) {
       else if (tag === 19) responseModel = decodeUtf8(buf, a, b);
       else if (tag === 20) decodeRetainedMapEntry(buf, a, b, customMetadata);
       else if (tag === 21) modelDisplayName = decodeUtf8(buf, a, b);
+      else if (tag === 22) responseModelFull = decodeUtf8(buf, a, b);
       pos = b;
     } else {
       pos = skipWireField(buf, wt, pos, end);
     }
   }
 
+  const finalResponseModel = responseModel || responseModelFull;
   const resolvedEnum = customMetadata.model_enum || resolveModelEnumFromInt(modelEnumInt, modelCatalog);
-  const catalogEntry = lookupCatalog(modelCatalog, { modelEnumInt, modelEnum: resolvedEnum, modelDisplayName, responseModel });
+  const catalogEntry = lookupCatalog(modelCatalog, { modelEnumInt, modelEnum: resolvedEnum, modelDisplayName, responseModel: finalResponseModel });
   const finalUsage = usage || {
     inputTokens: 0, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0,
     thinkingOutputTokens: 0, responseOutputTokens: 0, apiProvider: '', messageId: '', responseId: '',
@@ -255,7 +262,7 @@ function decodeChatModelMetadataHot(buf, start, end, modelCatalog) {
   return {
     model: resolvedEnum, modelEnumInt,
     modelDisplayName: modelDisplayName || catalogEntry?.displayName || catalogEntry?.label || '',
-    responseModel, usage: finalUsage, chatStartMetadata,
+    responseModel: finalResponseModel, usage: finalUsage, chatStartMetadata,
     contextWindowMetadata: chatStartMetadata?.contextWindowMetadata || null,
     timeToFirstTokenSec, streamingDurationSec, retryCount, customMetadata,
   };

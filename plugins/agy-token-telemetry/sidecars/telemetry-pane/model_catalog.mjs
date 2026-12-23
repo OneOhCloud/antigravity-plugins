@@ -1,5 +1,5 @@
 /**
- * @fileoverview Dynamic Antigravity 2.42.0 model catalog fetched from
+ * @fileoverview Dynamic Antigravity 2.43.0 model catalog fetched from
  * `GetAvailableModels` and `GetCascadeModelConfigData` with 60s TTL and
  * single-flight deduplication keyed per Language Server endpoint.
  */
@@ -34,11 +34,17 @@ function derivePlaceholderEnumInt(modelEnum) {
   return match ? 1000 + Number(match[1]) : 0;
 }
 
+function isConcreteModelEnum(val) {
+  return Boolean(val && val !== 'MODEL_UNSPECIFIED');
+}
+
 function normalizeClientModelConfig(raw) {
   return {
     label: String(raw?.label || ''),
     modelId: String(raw?.modelId || ''),
     modelEnum: String(raw?.modelOrAlias?.model || ''),
+    modelAlias: String(raw?.modelOrAlias?.alias || ''),
+    modelProvider: String(raw?.provider || ''),
     remainingFraction: typeof raw?.quotaInfo?.remainingFraction === 'number' ? raw.quotaInfo.remainingFraction : null,
     resetTime: String(raw?.quotaInfo?.resetTime || ''),
     tagTitle: String(raw?.tagTitle || ''),
@@ -47,24 +53,56 @@ function normalizeClientModelConfig(raw) {
 }
 
 function registerEntry(catalog, entry) {
-  const existing = entry.modelEnum ? catalog.byEnum.get(entry.modelEnum) : null;
+  const existing =
+    (isConcreteModelEnum(entry.modelEnum) ? catalog.byEnum.get(entry.modelEnum) : null) ||
+    (entry.modelId ? catalog.byModelId.get(entry.modelId) : null);
+  const remainingFraction = typeof existing?.quotaInfo?.remainingFraction === 'number'
+    ? existing.quotaInfo.remainingFraction
+    : typeof entry.quotaInfo?.remainingFraction === 'number'
+      ? entry.quotaInfo.remainingFraction
+      : typeof existing?.remainingFraction === 'number'
+        ? existing.remainingFraction
+        : typeof entry.remainingFraction === 'number'
+          ? entry.remainingFraction
+          : null;
+  const resetTime = String(
+    existing?.quotaInfo?.resetTime ||
+    entry.quotaInfo?.resetTime ||
+    existing?.resetTime ||
+    entry.resetTime ||
+    ''
+  );
+  const quotaInfo = remainingFraction !== null || resetTime
+    ? { ...(existing?.quotaInfo || entry.quotaInfo || {}), remainingFraction, resetTime }
+    : (existing?.quotaInfo || entry.quotaInfo || null);
   const merged = existing
     ? {
         ...existing,
+        modelEnum: isConcreteModelEnum(existing.modelEnum) ? existing.modelEnum : entry.modelEnum,
+        modelEnumInt: existing.modelEnumInt || entry.modelEnumInt,
         modelId: existing.modelId || entry.modelId,
+        modelAlias: existing.modelAlias || entry.modelAlias || '',
         displayName: existing.displayName || entry.displayName,
         label: existing.label || entry.label,
         apiProvider: existing.apiProvider || entry.apiProvider,
         modelProvider: existing.modelProvider || entry.modelProvider,
         maxTokens: existing.maxTokens || entry.maxTokens,
         maxOutputTokens: existing.maxOutputTokens || entry.maxOutputTokens,
-        quotaInfo: existing.quotaInfo || entry.quotaInfo,
+        quotaInfo,
+        remainingFraction,
+        resetTime,
         tagTitle: existing.tagTitle || entry.tagTitle,
         contextWindowOptions: existing.contextWindowOptions?.length > 0
           ? existing.contextWindowOptions : entry.contextWindowOptions,
       }
-    : entry;
-  if (merged.modelEnum) catalog.byEnum.set(merged.modelEnum, merged);
+    : {
+        ...entry,
+        modelAlias: entry.modelAlias || '',
+        quotaInfo,
+        remainingFraction,
+        resetTime,
+      };
+  if (isConcreteModelEnum(merged.modelEnum)) catalog.byEnum.set(merged.modelEnum, merged);
   if (merged.modelEnumInt > 0) catalog.byEnumInt.set(merged.modelEnumInt, merged);
   if (merged.modelId) catalog.byModelId.set(merged.modelId, merged);
   if (merged.displayName) catalog.byLabel.set(merged.displayName, merged);
@@ -81,10 +119,14 @@ function buildCatalog(availableResp, configResp, fetchedAtMs) {
       const modelEnum = String(raw.model || '');
       registerEntry(catalog, {
         modelEnum, modelEnumInt: derivePlaceholderEnumInt(modelEnum), modelId: String(modelId),
+        modelAlias: String(raw.alias || ''),
         displayName: String(raw.displayName || ''), label: String(raw.displayName || ''),
         apiProvider: String(raw.apiProvider || ''), modelProvider: String(raw.modelProvider || ''),
         maxTokens: Number(raw.maxTokens || 0), maxOutputTokens: Number(raw.maxOutputTokens || 0),
-        quotaInfo: raw.quotaInfo || null, tagTitle: '', contextWindowOptions: [],
+        quotaInfo: raw.quotaInfo || null,
+        remainingFraction: typeof raw.quotaInfo?.remainingFraction === 'number' ? raw.quotaInfo.remainingFraction : null,
+        resetTime: String(raw.quotaInfo?.resetTime || ''),
+        tagTitle: '', contextWindowOptions: [],
       });
     }
   }
@@ -93,10 +135,11 @@ function buildCatalog(availableResp, configResp, fetchedAtMs) {
   for (const cfg of catalog.clientModelConfigs) {
     registerEntry(catalog, {
       modelEnum: cfg.modelEnum, modelEnumInt: derivePlaceholderEnumInt(cfg.modelEnum),
-      modelId: cfg.modelId, displayName: cfg.label, label: cfg.label,
-      apiProvider: '', modelProvider: '', maxTokens: 0, maxOutputTokens: 0,
+      modelId: cfg.modelId, modelAlias: cfg.modelAlias, displayName: cfg.label, label: cfg.label,
+      apiProvider: '', modelProvider: cfg.modelProvider, maxTokens: 0, maxOutputTokens: 0,
       quotaInfo: cfg.remainingFraction !== null || cfg.resetTime
         ? { remainingFraction: cfg.remainingFraction, resetTime: cfg.resetTime } : null,
+      remainingFraction: cfg.remainingFraction, resetTime: cfg.resetTime,
       tagTitle: cfg.tagTitle, contextWindowOptions: cfg.contextWindowOptions,
     });
   }
@@ -147,11 +190,12 @@ export function startModelCatalogRefresher({ env = process.env, intervalMs = CAT
 
 export function resolveModelInfo(
   catalog,
-  { modelEnumInt = 0, modelEnum = '', modelDisplayName = '', responseModel = '' } = {}
+  { modelEnumInt = 0, modelEnum = '', modelDisplayName = '', responseModel = '', modelId = '' } = {}
 ) {
   if (!catalog) return null;
   if (modelEnumInt && catalog.byEnumInt?.has(modelEnumInt)) return catalog.byEnumInt.get(modelEnumInt);
-  if (modelEnum && catalog.byEnum?.has(modelEnum)) return catalog.byEnum.get(modelEnum);
+  if (isConcreteModelEnum(modelEnum) && catalog.byEnum?.has(modelEnum)) return catalog.byEnum.get(modelEnum);
+  if (modelId && catalog.byModelId?.has(modelId)) return catalog.byModelId.get(modelId);
   if (responseModel && catalog.byModelId?.has(responseModel)) return catalog.byModelId.get(responseModel);
   if (modelDisplayName && catalog.byLabel?.has(modelDisplayName)) return catalog.byLabel.get(modelDisplayName);
   return null;

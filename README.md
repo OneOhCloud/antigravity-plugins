@@ -41,7 +41,7 @@ git clone https://github.com/OneOhCloud/antigravity-plugins.git
 
 | Plugin Name | Category | Version | Languages | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| [`agy-token-telemetry`](./plugins/agy-token-telemetry/README.md) | Sidecar Aux Pane / Telemetry | `2.42.0` | `en`, `zh-CN` | Millisecond-boot reactive telemetry for Antigravity 2.42.0: native `node:sqlite` streaming reads, Language Server delta/stream APIs, 3-month incremental token KPIs, host metrics (`CPU / Load / Memory / Disk`), model & endpoint registry, live `tok/s` velocity, and `contextWindow` wafer matrix. |
+| [`agy-token-telemetry`](./plugins/agy-token-telemetry/README.md) | Sidecar Aux Pane / Telemetry | `2.43.0` | `en`, `zh-CN` | Millisecond-boot reactive telemetry for Antigravity 2.43.0: native `node:sqlite` streaming reads, Language Server delta/stream APIs, 3-month incremental token KPIs, host metrics (`CPU / Load / Memory / Disk`), Enterprise Gateway model catalog & Gemini Helium compatibility, live `tok/s` velocity, and `contextWindow` wafer matrix. |
 
 ---
 
@@ -69,7 +69,7 @@ antigravity-plugins/
 │               ├── sqlite_engine.mjs        # Read-only native node:sqlite streaming engine
 │               ├── sqlite_rpc.mjs           # Legacy re-export compatibility shim
 │               ├── proto_decoder.mjs        # Zero-allocation Protobuf wire decoder
-│               ├── ls_stream_client.mjs     # LS 2.42.0 summary stream & metadata delta client
+│               ├── ls_stream_client.mjs     # LS 2.43.0 summary stream & metadata delta client
 │               ├── model_catalog.mjs        # Dynamic AvailableModels & config catalog cache
 │               ├── index_store.mjs          # Persistent v2 incremental ledger & warmup store
 │               ├── session_tree.mjs         # Multi-surface discovery & conversation_parents tree

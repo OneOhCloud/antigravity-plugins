@@ -68,7 +68,7 @@ export function resolveConversationLifecycleStatus(node) {
   ) return 'active';
   if (Boolean(node.killed) || terminationReason === 1 || terminationReason === 2) return 'inactive';
   if (status === 'CASCADE_RUN_STATUS_COMPLETED') return 'completed';
-  if (node.isSubagent && (stepCount > 0 || terminationReason === 4 || terminationReason === 5)) return 'completed';
+  if (node.isSubagent && (stepCount > 0 || [4, 8, 9, 10, 12].includes(terminationReason))) return 'completed';
   return 'inactive';
 }
 

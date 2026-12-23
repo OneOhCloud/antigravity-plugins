@@ -41,7 +41,7 @@ git clone https://github.com/OneOhCloud/antigravity-plugins.git
 
 | 插件名称 | 类型 | 版本 | 支持语言 | 功能简介 |
 | :--- | :--- | :--- | :--- | :--- |
-| [`agy-token-telemetry`](./plugins/agy-token-telemetry/README.zh-CN.md) | Sidecar 侧边栏面板 / 遥测 | `2.42.0` | `en`, `zh-CN` | 面向 Antigravity 2.42.0 的毫秒级响应式遥测插件：内置 `node:sqlite` 流式只读引擎、Language Server 增量/流式接口、近 3 个月增量历史用量、本机 `CPU / 负载 / 内存 / 磁盘` 指标、模型与端点映射、实时 `tok/s` 速率及上下文窗口晶圆矩阵。 |
+| [`agy-token-telemetry`](./plugins/agy-token-telemetry/README.zh-CN.md) | Sidecar 侧边栏面板 / 遥测 | `2.43.0` | `en`, `zh-CN` | 面向 Antigravity 2.43.0 的毫秒级响应式遥测插件：内置 `node:sqlite` 流式只读引擎、Language Server 增量/流式接口、近 3 个月增量历史用量、本机 `CPU / 负载 / 内存 / 磁盘` 指标、兼容 Enterprise Gateway 模型目录与 Gemini Helium、实时 `tok/s` 速率及上下文窗口晶圆矩阵。 |
 
 ---
 
@@ -69,7 +69,7 @@ antigravity-plugins/
 │               ├── sqlite_engine.mjs        # 内置 node:sqlite 只读流式解码引擎
 │               ├── sqlite_rpc.mjs           # 旧版导入兼容重导出垫片
 │               ├── proto_decoder.mjs        # 零分配 Protobuf wire-format 解码器
-│               ├── ls_stream_client.mjs     # LS 2.42.0 摘要流与元数据增量客户端
+│               ├── ls_stream_client.mjs     # LS 2.43.0 摘要流与元数据增量客户端
 │               ├── model_catalog.mjs        # 动态 AvailableModels 与配置目录缓存
 │               ├── index_store.mjs          # 持久化 v2 增量账本与分块预热存储
 │               ├── session_tree.mjs         # 双端会话发现与 conversation_parents 树构建
